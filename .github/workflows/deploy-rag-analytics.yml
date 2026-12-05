@@ -3,7 +3,7 @@ name: Deploy RAG Analytics Lambda
 on:
   push:
     branches:
-      - master
+      - main
     paths:
       - 'lambda/rag-analytics/**'
       - '.github/workflows/deploy-rag-analytics.yml'

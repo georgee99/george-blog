@@ -3,7 +3,7 @@ name: Notify Subscribers
 on:
   push:
     branches:
-      - master
+      - main
     paths:
       - 'content/posts/*.mdx'
   workflow_dispatch:

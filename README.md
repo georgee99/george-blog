@@ -143,7 +143,7 @@ The command prints the endpoint URLs. Take the shared prefix up to and including
 
 Notes:
 
-- After the initial deployment, pushes to `master` that change `lambda/rag-analytics/**` automatically type-check and deploy this service through the `Deploy RAG Analytics Lambda` GitHub workflow. The workflow can also be started manually.
+- After the initial deployment, pushes to `main` that change `lambda/rag-analytics/**` automatically type-check and deploy this service through the `Deploy RAG Analytics Lambda` GitHub workflow. The workflow can also be started manually.
 - Deploy the analytics stack before the app to add the private feedback endpoint and its IAM role. No new environment variables are required; the deployment role must be allowed to create/update the Lambda, API Gateway method and IAM role. Do not deploy as part of review.
 - Configure the GitHub repository secrets `AWS_DEPLOY_ROLE_ARN` (an AWS OIDC role with permission to deploy this service's CloudFormation resources) and `RAG_ANALYTICS_API_KEY` (the same value configured in Vercel). The AWS deployment role secret is also used by the existing Lambda workflow.
 - The table has `DeletionPolicy: Retain`: removing the stack leaves the table (and its data) behind. Delete it manually if you really want it gone.
