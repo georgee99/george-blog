@@ -45,6 +45,18 @@ const securityHeaders = [
 ];
 
 const nextConfig: NextConfig = {
+  async redirects() {
+    const names = [
+      ...Array.from({ length: 38 }, (_, index) => `M${index + 1}`),
+      ...Array.from({ length: 39 }, (_, index) => `S${index + 1}`),
+      "S_M_1",
+    ];
+    return names.map((name) => ({
+      source: `/meow/${name}.png`,
+      destination: `/meow/blog/${name}.png`,
+      permanent: true,
+    }));
+  },
   async headers() {
     return [
       {

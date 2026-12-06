@@ -12,7 +12,7 @@ export default function NotFound() {
       <div className="max-w-md space-y-6">
         <div className="flex justify-center">
           <Image
-            src="/meow/S_M_1.png"
+            src="/meow/blog/S_M_1.png"
             alt="Lost cats"
             width={300}
             height={300}
