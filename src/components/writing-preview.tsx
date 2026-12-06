@@ -20,9 +20,9 @@ const components: Components = {
   ),
 }
 
-export default function WritingPreview({ body, imageUrl, image }: { body: string; imageUrl: string; image: string }) {
+export default function WritingPreview({ body, images }: { body: string; images: Record<string, string> }) {
   return (
-    <DraftImageContext.Provider value={{ path: imageUrl, data: image }}>
+    <DraftImageContext.Provider value={images}>
       <div className="prose max-h-96 max-w-none overflow-auto border border-neutral-300 p-4 dark:prose-invert dark:border-neutral-700">
         <Markdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw, [rehypeSanitize, schema]]} components={components}>
           {body}

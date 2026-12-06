@@ -99,7 +99,32 @@ test('authenticated, versioned draft and image lifecycle', async () => {
     assert.equal(read.body.value.fields.imageName, 'M40.png')
     assert.equal(read.body.value.fields.body, 'unfinished')
     assert.equal((await request({ action: 'list' })).body.drafts.length, 1)
-    assert.equal((await request({ action: 'delete', id, version: imageSaved.body.version })).status, 200)
+    const svg = `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><rect /></svg>').toString('base64')}`
+    const uploadedSvg = await request({ action: 'image', id, image: svg })
+    assert.equal(uploadedSvg.status, 200)
+    const multi = { ...edited, fields: {
+      ...edited.fields,
+      images: [
+        { name: 'M40.png', kind: 'cat', key: uploaded.body.imageKey },
+        { name: 'diagram.svg', kind: 'other', key: uploadedSvg.body.imageKey },
+      ],
+    } }
+    const multiSaved = await request({ action: 'save', id, version: imageSaved.body.version, value: multi })
+    assert.equal(multiSaved.status, 200)
+    assert.equal((await request({ action: 'read', id })).body.image, '')
+    assert.equal((await request({ action: 'read-image', id, version: multiSaved.body.version, imageKey: uploadedSvg.body.imageKey })).body.image, svg)
+    assert.equal((await request({ action: 'read-image', id, version: imageSaved.body.version, imageKey: uploadedSvg.body.imageKey })).status, 409)
+    assert.equal((await request({ action: 'read-image', id, version: multiSaved.body.version, imageKey: `images/${id}/${'a'.repeat(64)}` })).status, 404)
+    const duplicate = { ...multi, fields: { ...multi.fields, images: [...multi.fields.images, { ...multi.fields.images[0], name: 'm40.PNG' }] } }
+    assert.equal((await request({ action: 'save', id, version: multiSaved.body.version, value: duplicate })).status, 400)
+    const tooMany = { ...multi, fields: { ...multi.fields, images: Array.from({ length: 11 }, (_, i) => ({ name: `${i}.png`, kind: 'cat', key: uploaded.body.imageKey })) } }
+    assert.equal((await request({ action: 'save', id, version: multiSaved.body.version, value: tooMany })).status, 400)
+    const multiLock = await request({ action: 'lock', id, version: multiSaved.body.version })
+    assert.equal(multiLock.status, 200)
+    assert.equal((await request({ action: 'complete', id, version: multiLock.body.version, lockId: multiLock.body.lockId, value: { ...multi, fields: { ...multi.fields, images: [] } } })).status, 400)
+    const multiReleased = await request({ action: 'complete', id, version: multiLock.body.version, lockId: multiLock.body.lockId, value: multi })
+    assert.equal(multiReleased.status, 200)
+    assert.equal((await request({ action: 'delete', id, version: multiReleased.body.version })).status, 200)
     assert.equal((await request({ action: 'read', id })).status, 404)
     assert.equal((await request({ action: 'list' })).body.drafts.length, 0)
     assert.equal(objects.has(uploaded.body.imageKey), true)

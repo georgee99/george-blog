@@ -3,10 +3,11 @@ import sharp from 'sharp'
 import { requireAdminApi } from '@/lib/admin-auth'
 import { validateBody, validateDraft } from '@/lib/blog-admin/content'
 import { imageType, imageUrl, oraclePath, validImageName } from '@/lib/blog-admin/image'
+import { validateSvg } from '@/lib/blog-admin/svg'
 import { optimizeCatOracleImage } from '@/lib/cat-oracle-image'
 import { draftStorage, DraftStorageError } from '@/lib/blog-admin/drafts-client'
-import type { StoredDraft, StoredDraftResult } from '@/lib/blog-admin/drafts'
-import { GithubError, installationToken, listDrafts, loadDraft, previewStatus, publishDraft, savePreview } from '@/lib/blog-admin/github'
+import { storedImages, type StoredDraft, type StoredDraftResult } from '@/lib/blog-admin/drafts'
+import { GithubError, installationToken, listDrafts, loadDraft, loadDraftImage, previewStatus, publishDraft, savePreview, type PreviewImage } from '@/lib/blog-admin/github'
 import { readJson, RequestError } from '@/lib/blog-admin/request'
 
 export const dynamic = 'force-dynamic'
@@ -44,6 +45,14 @@ export async function GET(req: NextRequest) {
   }
   try {
     const token = await installationToken()
+    if (action === 'load-image') {
+      const sha = req.nextUrl.searchParams.get('sha')
+      const path = req.nextUrl.searchParams.get('path')
+      if (!sha || !/^[0-9a-f]{40}$/i.test(sha) || !path) {
+        return NextResponse.json({ error: 'Invalid draft image.' }, { status: 400, headers })
+      }
+      return NextResponse.json(await loadDraftImage(token, number, slug, sha, path), { headers })
+    }
     return NextResponse.json(action === 'load' ? await loadDraft(token, number, slug) : await previewStatus(token, number, slug), { headers })
   } catch (error) {
     return failure(error)
@@ -93,37 +102,50 @@ export async function POST(req: NextRequest) {
       result = { number: stored.value.number, sha: stored.value.savedSha }
       updated = { ...stored.value, published: true }
     } else {
-      const name = stored.value.fields.imageName
-      if (name !== null && !validImageName(name)) throw new DraftStorageError('Invalid image filename.', 400)
-      const type = name === null ? 'png' : imageType(name)
-      try { await validateBody(draft.body, imageUrl(name, draft.slug)) } catch (error) {
+      const metadata = storedImages(stored.value.fields)
+      if (!metadata.length || metadata.length > 10 || !metadata.some((image) => image.kind === 'cat')) {
+        throw new DraftStorageError('Upload up to 10 images, including a cat image.', 400)
+      }
+      try { await validateBody(draft.body, metadata.map(({ name, kind }) => imageUrl(name, draft.slug, kind))) } catch (error) {
         throw new DraftStorageError(error instanceof Error ? error.message : 'Invalid article.', 400)
       }
-      if (!/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(stored.image)) {
-        throw new DraftStorageError('Upload a PNG, JPEG or WebP cat image.', 400)
-      }
-      const original = Buffer.from(stored.image.slice(stored.image.indexOf(',') + 1), 'base64')
-      if (!original.length || original.length > 2 * 1024 * 1024) throw new DraftStorageError('The image must be no larger than 2 MB.', 400)
-      let image: Buffer
-      let optimized: Buffer | null = null
-      try {
-        const source = sharp(original, { limitInputPixels: 20_000_000 })
-        const metadata = await source.metadata()
-        if (!type || metadata.format !== type || !stored.image.startsWith(`data:image/${type};base64,`)) {
+      const images: PreviewImage[] = []
+      for (const item of metadata) {
+        if (item.name !== null && !validImageName(item.name)) throw new DraftStorageError('Invalid image filename.', 400)
+        const type = item.name === null ? 'png' : imageType(item.name)
+        const data = 'images' in stored.value.fields
+          ? (await draftStorage<{ image: string }>({ action: 'read-image', id, version: stored.version, imageKey: item.key })).image
+          : stored.image
+        if (!type || !data.startsWith(`data:image/${type};base64,`) || !/^data:image\/(?:png|jpeg|webp|svg\+xml);base64,[A-Za-z0-9+/]+={0,2}$/.test(data)) {
           throw new DraftStorageError('The filename extension must match the uploaded image format.', 400)
         }
-        image = await source.rotate().toFormat(type).toBuffer()
-        if (oraclePath(name)) optimized = await optimizeCatOracleImage(image).toBuffer()
-      } catch (error) {
-        if (error instanceof DraftStorageError) throw error
-        throw new DraftStorageError('The cat image could not be decoded. Choose a valid image under 20 million pixels.', 400)
+        const original = Buffer.from(data.slice(data.indexOf(',') + 1), 'base64')
+        if (!original.length || original.length > 2 * 1024 * 1024) throw new DraftStorageError('Each image must be no larger than 2 MB.', 400)
+        let image: Buffer
+        let optimized: Buffer | null = null
+        try {
+          if (type === 'svg+xml') {
+            validateSvg(original)
+            image = original
+          } else {
+            const source = sharp(original, { limitInputPixels: 20_000_000 })
+            const info = await source.metadata()
+            if (info.format !== type) throw new DraftStorageError('The filename extension must match the uploaded image format.', 400)
+            image = await source.rotate().toFormat(type).toBuffer()
+            if (oraclePath(item.name, item.kind)) optimized = await optimizeCatOracleImage(image).toBuffer()
+          }
+        } catch (error) {
+          if (error instanceof DraftStorageError) throw error
+          throw new DraftStorageError(`The image ${item.name ?? 'cat'} is invalid or unsupported.`, 400)
+        }
+        if (image.length > 2 * 1024 * 1024) throw new DraftStorageError('A converted image is too large; use a smaller image.', 400)
+        images.push({ name: item.name, kind: item.kind, image, optimized })
       }
-      if (image.length > 2 * 1024 * 1024) throw new DraftStorageError('The converted image is too large; use a smaller image.', 400)
       if (stored.value.number && stored.value.savedSha) {
         const status = await previewStatus(token, stored.value.number, draft.slug)
         if (status.sha !== stored.value.savedSha) throw new DraftStorageError('The branch changed outside this editor. Recover the pull request before updating it.', 409)
       }
-      result = await savePreview(token, draft, image, name, optimized, stored.value.number ?? undefined, stored.value.savedSha || undefined, () => { githubStarted = true })
+      result = await savePreview(token, draft, images, stored.value.number ?? undefined, stored.value.savedSha || undefined, () => { githubStarted = true })
       updated = { ...stored.value, number: result.number, savedSha: result.sha, savedFields: JSON.stringify(stored.value.fields) }
     }
     const completed = await draftStorage<{ version: string }>({ action: 'complete', id, version: acquired.version, lockId: acquired.lockId, value: updated })

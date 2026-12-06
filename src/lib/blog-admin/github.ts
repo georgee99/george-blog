@@ -1,7 +1,7 @@
 import { createSign, randomUUID } from 'node:crypto'
 import matter from 'gray-matter'
 import { postSource, validateDraft, type BlogDraft } from './content'
-import { imagePath, imageType, oraclePath, validImageName } from './image'
+import { imagePath, imageType, oraclePath, validImageName, type ImageKind } from './image'
 
 const repo = '/repos/georgee99/george-blog'
 const branchPrefix = 'blog-admin/'
@@ -26,6 +26,13 @@ interface Deployment {
 interface DeploymentStatus {
   state: string
   environment_url: string
+}
+
+export interface PreviewImage {
+  name: string | null
+  kind: ImageKind
+  image: Buffer
+  optimized: Buffer | null
 }
 
 export class GithubError extends Error {
@@ -106,27 +113,43 @@ async function getDraftPull(token: string, number: number, slug: string) {
     throw new GithubError('This is not an open blog draft pull request.', 409)
   }
   const files = await github<Array<{ filename: string; status: string }>>(`${repo}/pulls/${number}/files?per_page=100`, token)
-  const imageFiles = files.filter((file) => file.filename === imagePath(null, slug) ||
-    (file.filename.startsWith('public/meow/blog/') && validImageName(file.filename.slice('public/meow/blog/'.length))))
-  if (imageFiles.length !== 1) throw new GithubError('The draft must add exactly one valid image.', 409)
-  const image = imageFiles[0].filename
-  const name = image.startsWith('public/meow/blog/') ? image.slice('public/meow/blog/'.length) : null
-  const optimized = oraclePath(name)
-  const expected = new Set([`content/posts/${slug}.mdx`, image, ...(optimized ? [optimized] : [])])
-  if (files.length !== expected.size || files.some((file) => file.status !== 'added' || !expected.has(file.filename))) {
-    throw new GithubError('The draft must add exactly its post, image and required oracle asset; review the pull request on GitHub.', 409)
+  const images: Array<{ path: string; name: string | null; kind: ImageKind; optimized: string | null }> = []
+  for (const file of files) {
+    let name: string | null
+    let kind: ImageKind
+    if (file.filename === imagePath(null, slug)) { name = null; kind = 'cat' }
+    else if (file.filename.startsWith('public/meow/blog/')) { name = file.filename.slice('public/meow/blog/'.length); kind = 'cat' }
+    else if (file.filename.startsWith('public/inserts/')) { name = file.filename.slice('public/inserts/'.length); kind = 'other' }
+    else continue
+    if (name !== null && !validImageName(name)) continue
+    images.push({ path: file.filename, name, kind, optimized: oraclePath(name, kind) })
   }
-  return { pr, image, name, optimized }
+  if (!images.length || images.length > 10 || !images.some((image) => image.kind === 'cat')) {
+    throw new GithubError('The draft must add up to 10 valid images, including a cat image.', 409)
+  }
+  const expected = new Set([`content/posts/${slug}.mdx`, ...images.flatMap((image) => [image.path, ...(image.optimized ? [image.optimized] : [])])])
+  const normalized = new Set([...expected].map((path) => path.normalize('NFC').toLowerCase()))
+  if (normalized.size !== expected.size || files.length !== expected.size || files.some((file) => file.status !== 'added' || !expected.has(file.filename))) {
+    throw new GithubError('The draft must add exactly its post, images and required oracle assets; review the pull request on GitHub.', 409)
+  }
+  return { pr, images }
 }
 
-export async function savePreview(token: string, draft: BlogDraft, image: Buffer, name: string | null, optimizedImage: Buffer | null, number?: number, expectedSha?: string, beforeWrite?: () => void) {
+export async function savePreview(token: string, draft: BlogDraft, images: PreviewImage[], number?: number, expectedSha?: string, beforeWrite?: () => void) {
   const postPath = `content/posts/${draft.slug}.mdx`
-  const catPath = imagePath(name, draft.slug)
-  const optimized = oraclePath(name)
-  if (Boolean(optimized) !== Boolean(optimizedImage)) throw new GithubError('The oracle image is missing or unexpected.', 400)
-  await Promise.all([assertAbsentOnMain(token, postPath), assertAbsentOnMain(token, catPath), ...(optimized ? [assertAbsentOnMain(token, optimized)] : [])])
+  if (!images.length || images.length > 10 || !images.some((image) => image.kind === 'cat')) throw new GithubError('Upload up to 10 images, including a cat image.', 400)
+  const paths = images.map((image) => ({ ...image, path: imagePath(image.name, draft.slug, image.kind), oracle: oraclePath(image.name, image.kind) }))
+  const unique = new Set<string>()
+  for (const image of paths) {
+    if (Boolean(image.oracle) !== Boolean(image.optimized)) throw new GithubError('The oracle image is missing or unexpected.', 400)
+    for (const path of [image.path, ...(image.oracle ? [image.oracle] : [])]) {
+      const key = path.normalize('NFC').toLowerCase()
+      if (unique.has(key)) throw new GithubError('Duplicate image filename.', 400)
+      unique.add(key)
+    }
+  }
+  await Promise.all([postPath, ...paths.flatMap((image) => [image.path, ...(image.oracle ? [image.oracle] : [])])].map((path) => assertAbsentOnMain(token, path)))
   const existing = number ? await getDraftPull(token, number, draft.slug) : null
-  if (existing && existing.image !== catPath) throw new GithubError('The image filename cannot change after creating a preview.', 409)
   const pr = existing?.pr
   if (pr && expectedSha && pr.head.sha !== expectedSha) {
     throw new GithubError('The branch changed outside this editor. Recover the pull request before updating it.', 409)
@@ -135,14 +158,23 @@ export async function savePreview(token: string, draft: BlogDraft, image: Buffer
   const parent = pr?.head.sha ?? (await github<{ object: { sha: string } }>(`${repo}/git/ref/heads/main`, token)).object.sha
   const commit = await github<{ tree: { sha: string } }>(`${repo}/git/commits/${parent}`, token)
   beforeWrite?.()
-  const blob = await github<{ sha: string }>(`${repo}/git/blobs`, token, 'POST', { content: image.toString('base64'), encoding: 'base64' })
-  const oracleBlob = optimizedImage ? await github<{ sha: string }>(`${repo}/git/blobs`, token, 'POST', { content: optimizedImage.toString('base64'), encoding: 'base64' }) : null
+  const entries = await Promise.all(paths.map(async (image) => {
+    const blob = await github<{ sha: string }>(`${repo}/git/blobs`, token, 'POST', { content: image.image.toString('base64'), encoding: 'base64' })
+    const oracleBlob = image.optimized ? await github<{ sha: string }>(`${repo}/git/blobs`, token, 'POST', { content: image.optimized.toString('base64'), encoding: 'base64' }) : null
+    return [
+      { path: image.path, mode: '100644', type: 'blob', sha: blob.sha },
+      ...(image.oracle && oracleBlob ? [{ path: image.oracle, mode: '100644', type: 'blob', sha: oracleBlob.sha }] : []),
+    ]
+  }))
+  const currentPaths = new Set(paths.flatMap((image) => [image.path, ...(image.oracle ? [image.oracle] : [])]))
+  const removed = existing?.images.flatMap((image) => [image.path, ...(image.optimized ? [image.optimized] : [])])
+    .filter((path) => !currentPaths.has(path)).map((path) => ({ path, mode: '100644', type: 'blob', sha: null })) ?? []
   const tree = await github<{ sha: string }>(`${repo}/git/trees`, token, 'POST', {
     base_tree: commit.tree.sha,
     tree: [
       { path: postPath, mode: '100644', type: 'blob', content: postSource(draft) },
-      { path: catPath, mode: '100644', type: 'blob', sha: blob.sha },
-      ...(optimized && oracleBlob ? [{ path: optimized, mode: '100644', type: 'blob', sha: oracleBlob.sha }] : []),
+      ...entries.flat(),
+      ...removed,
     ],
   })
   const next = await github<{ sha: string }>(`${repo}/git/commits`, token, 'POST', {
@@ -189,18 +221,24 @@ async function readFile(token: string, path: string, ref: string) {
 }
 
 export async function loadDraft(token: string, number: number, slug: string) {
-  const { pr, image: imageFile, name } = await getDraftPull(token, number, slug)
-  const [source, image] = await Promise.all([
-    readFile(token, `content/posts/${slug}.mdx`, pr.head.sha),
-    readFile(token, imageFile, pr.head.sha),
-  ])
+  const { pr, images } = await getDraftPull(token, number, slug)
+  const source = await readFile(token, `content/posts/${slug}.mdx`, pr.head.sha)
   const parsed = matter(source.toString('utf8'))
   const rawDate: unknown = parsed.data.date
   const date = rawDate instanceof Date && !Number.isNaN(rawDate.valueOf())
     ? rawDate.toISOString().slice(0, 10)
     : rawDate
   const draft = validateDraft({ ...parsed.data, date, slug, body: parsed.content.trimStart() })
-  return { draft, image: `data:image/${name ? imageType(name) : 'png'};base64,${image.toString('base64')}`, imageName: name, sha: pr.head.sha, number: pr.number }
+  return { draft, images: images.map(({ name, kind }) => ({ name, kind })), sha: pr.head.sha, number: pr.number }
+}
+
+export async function loadDraftImage(token: string, number: number, slug: string, sha: string, path: string) {
+  const { pr, images } = await getDraftPull(token, number, slug)
+  if (pr.head.sha !== sha) throw new GithubError('The branch changed. Reopen the preview draft.', 409)
+  const image = images.find((item) => item.path === path)
+  if (!image) throw new GithubError('Draft image not found.', 404)
+  const content = await readFile(token, image.path, sha)
+  return { image: `data:image/${image.name ? imageType(image.name) : 'png'};base64,${content.toString('base64')}` }
 }
 
 export async function previewStatus(token: string, number: number, slug: string) {
@@ -233,11 +271,11 @@ export async function publishDraft(token: string, number: number, slug: string, 
   if (status.state !== 'ready' || status.sha !== expectedSha) {
     throw new GithubError('The latest draft must have a ready preview before publishing.', 409)
   }
-  const { pr, image, optimized } = await getDraftPull(token, number, slug)
+  const { pr, images } = await getDraftPull(token, number, slug)
   if (pr.head.sha !== expectedSha) throw new GithubError('The branch changed outside this editor.', 409)
   await Promise.all([
-    assertAbsentOnMain(token, `content/posts/${slug}.mdx`), assertAbsentOnMain(token, image),
-    ...(optimized ? [assertAbsentOnMain(token, optimized)] : []),
+    assertAbsentOnMain(token, `content/posts/${slug}.mdx`),
+    ...images.flatMap((image) => [assertAbsentOnMain(token, image.path), ...(image.optimized ? [assertAbsentOnMain(token, image.optimized)] : [])]),
   ])
   beforeMerge?.()
   const result = await github<{ merged: boolean; message: string }>(`${repo}/pulls/${number}/merge`, token, 'PUT', {

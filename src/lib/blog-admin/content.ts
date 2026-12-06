@@ -19,9 +19,9 @@ interface MdxNode {
   children?: MdxNode[]
 }
 
-function restrictMdx(requiredImagePath?: string) {
+function restrictMdx(requiredImagePaths: string[] = []) {
   return () => (tree: MdxNode) => {
-    let hasImage = false
+    const foundImages = new Set<string>()
     function visit(node: MdxNode) {
       if (node.type === 'mdxjsEsm' || node.type === 'mdxFlowExpression' || node.type === 'mdxTextExpression') {
         throw new Error('JavaScript expressions and imports are not supported in the editor.')
@@ -33,19 +33,21 @@ function restrictMdx(requiredImagePath?: string) {
               !attribute.name || !allowed.has(attribute.name) || typeof attribute.value !== 'string')) {
           throw new Error('Only static <img> tags are supported in the editor; use Markdown for other content.')
         }
-        if (node.attributes?.some((attribute) => attribute.name === 'src' && attribute.value === requiredImagePath)) hasImage = true
+        const src = node.attributes?.find((attribute) => attribute.name === 'src')?.value
+        if (typeof src === 'string') foundImages.add(src)
       }
-      if (node.type === 'image' && node.url === requiredImagePath) hasImage = true
+      if (node.type === 'image' && node.url) foundImages.add(node.url)
       node.children?.forEach(visit)
     }
     visit(tree)
-    if (requiredImagePath && !hasImage) throw new Error('Insert the uploaded cat image into the article before creating a preview.')
+    const missing = requiredImagePaths.find((path) => !foundImages.has(path))
+    if (missing) throw new Error(`Insert the uploaded image ${missing} into the article before creating a preview.`)
   }
 }
 
-export async function validateBody(body: string, requiredImagePath?: string) {
+export async function validateBody(body: string, requiredImagePaths: string | string[] = []) {
   if (!body.trim() || body.length > 100_000) throw new Error('Article text is required and must be at most 100,000 characters.')
-  await compile(body, { remarkPlugins: [remarkGfm, restrictMdx(requiredImagePath)] })
+  await compile(body, { remarkPlugins: [remarkGfm, restrictMdx(typeof requiredImagePaths === 'string' ? [requiredImagePaths] : requiredImagePaths)] })
 }
 
 export function validateDraft(input: unknown): BlogDraft {

@@ -4,8 +4,18 @@ import { useEffect, useRef, useState } from 'react'
 import { validateBlogPreview } from '@/app/admin/blog/actions'
 import WritingPreview from '@/components/writing-preview'
 import { tagKey, tagOptions } from '@/lib/blog-admin/tags'
-import { imageType, imageUrl as draftImageUrl, validImageName } from '@/lib/blog-admin/image'
-import type { StoredDraft, StoredDraftResult } from '@/lib/blog-admin/drafts'
+import { imagePath, imageTag, imageType, imageUrl as draftImageUrl, insertUploadedImage, validImageName, type ImageKind } from '@/lib/blog-admin/image'
+import { storedImages, type StoredDraft, type StoredDraftResult } from '@/lib/blog-admin/drafts'
+
+interface EditorImage {
+  name: string | null
+  kind: ImageKind
+  data: string
+}
+
+interface SavedImage extends EditorImage {
+  key: string
+}
 
 interface Fields {
   title: string
@@ -14,8 +24,7 @@ interface Fields {
   description: string
   tags: string[]
   body: string
-  image: string
-  imageName: string | null
+  images: EditorImage[]
 }
 
 interface Status {
@@ -41,15 +50,15 @@ interface CloudDraft {
 
 interface LoadedDraft {
   draft: { title: string; slug: string; date: string; description: string; tags: string[]; body: string }
-  image: string
-  imageName: string | null
+  images: Array<{ name: string | null; kind: ImageKind }>
   sha: string
   number: number
 }
 
-const empty: Fields = { title: '', slug: '', date: '', description: '', tags: [], body: '', image: '', imageName: null }
+const empty: Fields = { title: '', slug: '', date: '', description: '', tags: [], body: '', images: [] }
 const input = 'mt-1 block w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-sm text-neutral-900 dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-100'
 const button = 'rounded-md border border-neutral-300 px-4 py-2 text-sm hover:border-neutral-500 disabled:cursor-not-allowed disabled:opacity-50 dark:border-neutral-700'
+const draftCard = 'group flex w-full items-center justify-between gap-4 rounded-md border border-neutral-200 bg-white px-4 py-3 text-left transition-colors hover:border-neutral-400 hover:bg-neutral-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-500 disabled:cursor-not-allowed disabled:opacity-50 dark:border-neutral-700 dark:bg-neutral-900 dark:hover:border-neutral-500 dark:hover:bg-neutral-800'
 
 async function storage<T>(data: object): Promise<T> {
   return responseJson<T>(await fetch('/api/admin/blog/drafts', {
@@ -81,21 +90,25 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
   const [cursor, setCursor] = useState<string | null>(null)
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
   const [durableSnapshot, setDurableSnapshot] = useState('')
-  const [imageKey, setImageKey] = useState<string | null>(null)
-  const [durableImage, setDurableImage] = useState('')
+  const [durableImages, setDurableImages] = useState<SavedImage[]>([])
+  const [imageKind, setImageKind] = useState<ImageKind>('cat')
   const [lockedAt, setLockedAt] = useState<string | null>(null)
   const [newTag, setNewTag] = useState('')
   const [tagError, setTagError] = useState('')
   const textarea = useRef<HTMLTextAreaElement>(null)
   const timer = useRef<number | null>(null)
-  const store = useRef<{ id: string; version: string | null; image: string; imageKey: string | null; last: string; blocked: boolean; queue: Promise<void> }>({
-    id: '', version: null, image: '', imageKey: null, last: '', blocked: false, queue: Promise.resolve(),
+  const store = useRef<{ id: string; version: string | null; images: SavedImage[]; last: string; blocked: boolean; queue: Promise<void> }>({
+    id: '', version: null, images: [], last: '', blocked: false, queue: Promise.resolve(),
   })
-  const { image: currentImage, ...textFields } = fields
-  const snapshot = JSON.stringify({ ...textFields, imageKey })
-  const dirty = currentImage !== durableImage || snapshot !== savedFields
+  const { images: currentImages, ...textFields } = fields
+  const snapshotImages = currentImages.map((image) => {
+    const saved = durableImages.find((item) => item.name === image.name && item.kind === image.kind && item.data === image.data)
+    return { name: image.name, kind: image.kind, key: saved?.key ?? null }
+  })
+  const snapshot = JSON.stringify({ ...textFields, images: snapshotImages })
+  const dirty = snapshotImages.some((image) => !image.key) || snapshot !== savedFields
   const currentSnapshot = JSON.stringify({ fields, number, savedFields, savedSha, published })
-  const hasContent = Boolean(fields.title || fields.slug || fields.date || fields.description || fields.tags.length || fields.body || fields.image || number)
+  const hasContent = Boolean(fields.title || fields.slug || fields.date || fields.description || fields.tags.length || fields.body || fields.images.length || number)
 
   useEffect(() => {
     store.current.id = crypto.randomUUID()
@@ -109,15 +122,17 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
       if (state.blocked) throw new Error('This draft changed elsewhere. Copy your changes before reopening it.')
       if (raw === state.last && state.version) return
       setSaveState('saving')
-      if (values.image !== state.image) {
-        state.imageKey = values.image ? (await storage<{ imageKey: string }>({ action: 'image', id: state.id, image: values.image })).imageKey : null
-        state.image = values.image
-        setImageKey(state.imageKey)
-        setDurableImage(state.image)
+      const savedImages: SavedImage[] = []
+      for (const image of values.images) {
+        const saved = state.images.find((item) => item.name === image.name && item.kind === image.kind && item.data === image.data)
+        const key = saved?.key ?? (await storage<{ imageKey: string }>({ action: 'image', id: state.id, image: image.data })).imageKey
+        savedImages.push({ ...image, key })
       }
+      state.images = savedImages
+      setDurableImages(savedImages)
       const storedFields = {
         title: values.title, slug: values.slug, date: values.date, description: values.description,
-        tags: values.tags, body: values.body, imageName: values.imageName, imageKey: state.imageKey,
+        tags: values.tags, body: values.body, images: savedImages.map(({ name, kind, key }) => ({ name, kind, key })),
       }
       const value: StoredDraft = { fields: storedFields, number: pr, savedFields: previewFields, savedSha: sha, published: isPublished }
       try {
@@ -192,7 +207,7 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
     return () => { controller.abort(); window.clearInterval(timer) }
   }, [number, fields.slug, published])
 
-  function update(key: Exclude<keyof Fields, 'tags'>, value: string) {
+  function update(key: 'title' | 'slug' | 'date' | 'description' | 'body', value: string) {
     setFields((current) => ({ ...current, [key]: value }))
   }
 
@@ -231,34 +246,38 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
     setTagError('')
   }
 
-  function insertImage() {
-    if (!fields.image || (!fields.imageName && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(fields.slug))) {
-      setError('Upload an image before inserting it.')
-      return
-    }
+  function insertImage(image: EditorImage) {
     const element = textarea.current
     const start = element?.selectionStart ?? fields.body.length
     const end = element?.selectionEnd ?? start
-    const snippet = `<img src="${draftImageUrl(fields.imageName, fields.slug)}" alt="Cat" />`
+    const snippet = imageTag(image.name, fields.slug, image.kind)
     update('body', `${fields.body.slice(0, start)}${snippet}${fields.body.slice(end)}`)
     setError('')
   }
 
   async function upload(file: File | undefined) {
     if (!file) return
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 2 * 1024 * 1024) {
-      setError('Choose a PNG, JPEG or WebP image no larger than 2 MB.')
+    if (file.size > 2 * 1024 * 1024 || !file.size) {
+      setError('Choose an image no larger than 2 MB.')
       return
     }
-    if (!validImageName(file.name) || `image/${imageType(file.name)}` !== file.type) {
-      setError('Use a valid filename whose extension matches the PNG, JPEG or WebP image.')
+    const type = imageType(file.name)
+    if (!validImageName(file.name) || !type || (file.type && `image/${type}` !== file.type)) {
+      setError('Use a valid PNG, JPEG, WebP or SVG filename matching the image format.')
       return
     }
-    const currentName = fields.imageName ?? `blog-${fields.slug}.png`
-    if (number !== null && file.name !== currentName) {
-      setError(`The filename cannot change after creating a preview. Choose ${currentName}.`)
+    const existing = fields.images.find((image) => image.kind === imageKind &&
+      image.name?.normalize('NFC').toLowerCase() === file.name.normalize('NFC').toLowerCase())
+    if (existing && existing.name !== file.name) {
+      setError('An image with this filename already exists. Choose a different filename.')
       return
     }
+    if (existing && !window.confirm(`Replace ${file.name}? Existing article references will use the new image.`)) return
+    if (!existing && fields.images.length >= 10) {
+      setError('A post can have at most 10 images.')
+      return
+    }
+    setBusy(true)
     try {
       const data = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader()
@@ -266,11 +285,30 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
         reader.onerror = () => reject(new Error('Could not read the image.'))
         reader.readAsDataURL(file)
       })
-      setFields((current) => ({ ...current, image: data, imageName: number !== null ? current.imageName : file.name }))
+      const body = existing ? fields.body : insertUploadedImage(fields.body, file.name, fields.slug, imageKind)
+      if (body.length > 100_000) throw new Error('The article is too long to insert the image tag. Shorten it and try again.')
+      const image: EditorImage = { name: file.name, kind: imageKind, data: data.replace(/^data:[^;]*;base64,/, `data:image/${type};base64,`) }
+      setFields((latest) => ({
+        ...latest, body,
+        images: existing ? latest.images.map((item) => item === existing ? image : item) : [...latest.images, image],
+      }))
       setError('')
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not read the image.')
+    } finally {
+      setBusy(false)
     }
+  }
+
+  function removeImage(image: EditorImage) {
+    const url = draftImageUrl(image.name, fields.slug, image.kind)
+    if (fields.body.includes(url)) {
+      setError(`Remove references to ${url} from the article before removing the image.`)
+      return
+    }
+    if (!window.confirm('Remove this image from the draft?')) return
+    setFields((current) => ({ ...current, images: current.images.filter((item) => item !== image) }))
+    setError('')
   }
 
   async function preview() {
@@ -312,8 +350,12 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
   async function refreshVersion() {
     try {
       const result = await storage<StoredDraftResult>({ action: 'read', id: store.current.id })
+      const images = currentImages.map((image) => {
+        const saved = store.current.images.find((item) => item.name === image.name && item.kind === image.kind && item.data === image.data)
+        return { name: image.name, kind: image.kind, key: saved?.key ?? null }
+      })
       const unchanged = JSON.stringify(result.value) === JSON.stringify({
-        fields: { ...textFields, imageKey: store.current.imageKey }, number, savedFields, savedSha, published,
+        fields: { ...textFields, images }, number, savedFields, savedSha, published,
       })
       if (!unchanged) {
         store.current.blocked = true
@@ -368,18 +410,29 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
     return true
   }
 
-  function applyStored(result: StoredDraftResult) {
-    const { imageKey: key, ...text } = result.value.fields
-    const restored = { ...text, image: result.image }
-    const raw = JSON.stringify({ fields: restored, number: result.value.number, savedFields: result.value.savedFields, savedSha: result.value.savedSha, published: result.value.published })
-    Object.assign(store.current, { id: result.id, version: result.version, image: result.image, imageKey: key, last: raw, blocked: false })
+  async function applyStored(result: StoredDraftResult) {
+    const stored = result.value.fields
+    const metadata = storedImages(stored)
+    const savedImages: SavedImage[] = []
+    for (const image of metadata) {
+      const data = 'images' in stored
+        ? (await storage<{ image: string }>({ action: 'read-image', id: result.id, version: result.version, imageKey: image.key })).image
+        : result.image
+      savedImages.push({ ...image, data })
+    }
+    const text = { title: stored.title, slug: stored.slug, date: stored.date, description: stored.description, tags: stored.tags, body: stored.body }
+    const restored = { ...text, images: savedImages.map(({ name, kind, data }) => ({ name, kind, data })) }
+    const normalizedFields = { ...text, images: metadata }
+    const migratedSavedFields = 'images' in stored ? result.value.savedFields
+      : result.value.savedFields === JSON.stringify(stored) ? JSON.stringify(normalizedFields) : ''
+    const raw = JSON.stringify({ fields: restored, number: result.value.number, savedFields: migratedSavedFields, savedSha: result.value.savedSha, published: result.value.published })
+    Object.assign(store.current, { id: result.id, version: result.version, images: savedImages, last: 'images' in stored ? raw : '', blocked: false })
     setFields(restored)
     setNumber(result.value.number)
-    setSavedFields(result.value.savedFields)
+    setSavedFields(migratedSavedFields)
     setSavedSha(result.value.savedSha)
     setPublished(result.value.published)
-    setImageKey(key)
-    setDurableImage(result.image)
+    setDurableImages(savedImages)
     setDurableSnapshot(raw)
     setLockedAt(result.lockedAt)
     setSaveState('saved')
@@ -394,7 +447,7 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
     setError('')
     try {
       if (!await prepareSwitch()) return
-      applyStored(await storage<StoredDraftResult>({ action: 'read', id }))
+      await applyStored(await storage<StoredDraftResult>({ action: 'read', id }))
       setCloudDrafts(null)
       setDrafts(null)
     } catch (err) {
@@ -411,15 +464,23 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
       if (!await prepareSwitch()) return
       const params = new URLSearchParams({ action: 'load', number: String(draft.number), slug: draft.slug })
       const result = await responseJson<LoadedDraft>(await fetch(`/api/admin/blog?${params}`, { cache: 'no-store' }))
-      const restored = { ...result.draft, image: result.image, imageName: result.imageName }
-      Object.assign(store.current, { id: crypto.randomUUID(), version: null, image: '', imageKey: null, last: '', blocked: false })
+      const images: EditorImage[] = []
+      for (const image of result.images) {
+        const imageParams = new URLSearchParams({
+          action: 'load-image', number: String(result.number), slug: draft.slug, sha: result.sha,
+          path: imagePath(image.name, draft.slug, image.kind),
+        })
+        const loaded = await responseJson<{ image: string }>(await fetch(`/api/admin/blog?${imageParams}`, { cache: 'no-store' }))
+        images.push({ ...image, data: loaded.image })
+      }
+      const restored = { ...result.draft, images }
+      Object.assign(store.current, { id: crypto.randomUUID(), version: null, images: [], last: '', blocked: false })
       setFields(restored)
       setNumber(result.number)
       setSavedFields('')
       setSavedSha(result.sha)
       setPublished(false)
-      setImageKey(null)
-      setDurableImage('')
+      setDurableImages([])
       setDurableSnapshot('')
       setLockedAt(null)
       setStatus(null)
@@ -479,14 +540,13 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
   }
 
   function resetEditor() {
-    Object.assign(store.current, { id: crypto.randomUUID(), version: null, image: '', imageKey: null, last: '', blocked: false, queue: Promise.resolve() })
+    Object.assign(store.current, { id: crypto.randomUUID(), version: null, images: [], last: '', blocked: false, queue: Promise.resolve() })
     setFields(empty)
     setNumber(null)
     setSavedFields('')
     setSavedSha('')
     setPublished(false)
-    setImageKey(null)
-    setDurableImage('')
+    setDurableImages([])
     setDurableSnapshot('')
     setLockedAt(null)
     setStatus(null)
@@ -516,7 +576,7 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
     setBusy(true)
     try {
       await storage({ action: 'unlock', id: store.current.id, version: store.current.version })
-      applyStored(await storage<StoredDraftResult>({ action: 'read', id: store.current.id }))
+      await applyStored(await storage<StoredDraftResult>({ action: 'read', id: store.current.id }))
       setError('Check the GitHub pull request and recover it from GitHub drafts if needed before retrying.')
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not recover draft.')
@@ -525,7 +585,7 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
     }
   }
 
-  const imageUrl = draftImageUrl(fields.imageName, fields.slug)
+  const previewImages = Object.fromEntries(fields.images.map((image) => [draftImageUrl(image.name, fields.slug, image.kind), image.data]))
 
   if (!loaded) return <p>Loading editor…</p>
 
@@ -544,24 +604,61 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
       {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
       {statusError && <p role="alert" className="text-sm text-red-600">{statusError}</p>}
       {saveState === 'error' && !lockedAt && <button type="button" className={button} disabled={busy} onClick={() => void saveDraft(fields, number, savedFields, savedSha, published).catch(() => {})}>Retry save</button>}
-      <section className="space-y-2">
-        <button type="button" className={button} disabled={busy || Boolean(lockedAt)} onClick={() => void newDraft()}>Start a new draft</button>
-        <button type="button" className={button} disabled={busy} onClick={() => void listCloudDrafts()}>Find saved drafts</button>
-        {cloudDrafts && cloudDrafts.length === 0 && !cursor && <p className="text-sm">No saved drafts found.</p>}
-        {cloudDrafts && cloudDrafts.length > 0 && <ul className="space-y-2">
-          {cloudDrafts.map((draft) => <li key={draft.id}><button type="button" className="text-sm underline" disabled={busy} onClick={() => void openCloudDraft(draft.id)}>{draft.title || 'Untitled draft'}{draft.published ? ' (published)' : ''}</button></li>)}
-        </ul>}
-        {cursor && <button type="button" className={button} disabled={busy} onClick={() => void listCloudDrafts(cursor)}>Load more drafts</button>}
-        <button type="button" className={button} disabled={busy} onClick={() => void listDrafts()}>Find GitHub preview drafts</button>
-        {drafts && drafts.length === 0 && <p className="text-sm">No open GitHub preview drafts found.</p>}
-        {drafts && drafts.length > 0 && (
-          <ul className="space-y-2">
-            {drafts.map((draft) => (
-              <li key={draft.number}>
-                <button type="button" className="text-sm underline" disabled={busy} onClick={() => void openDraft(draft)}>{draft.title}</button>
-              </li>
-            ))}
-          </ul>
+      <section aria-label="Manage drafts" className="space-y-4">
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className={button} disabled={busy || Boolean(lockedAt)} onClick={() => void newDraft()}>Start a new draft</button>
+          <button type="button" className={button} disabled={busy} onClick={() => void listCloudDrafts()}>Find saved drafts</button>
+          <button type="button" className={button} disabled={busy} onClick={() => void listDrafts()}>Find GitHub preview drafts</button>
+        </div>
+        {cloudDrafts && (
+          <section aria-labelledby="saved-drafts-heading" className="space-y-3 rounded-lg border border-neutral-200 bg-neutral-50 p-4 dark:border-neutral-800 dark:bg-neutral-950">
+            <div>
+              <h2 id="saved-drafts-heading" className="text-sm font-semibold">Saved drafts</h2>
+              <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">Drafts saved to your storage, including published posts.</p>
+            </div>
+            {cloudDrafts.length === 0 && !cursor && <p className="text-sm text-neutral-500 dark:text-neutral-400">No saved drafts found.</p>}
+            {cloudDrafts.length > 0 && <ul className="space-y-2">
+              {cloudDrafts.map((draft) => (
+                <li key={draft.id}>
+                  <button type="button" className={draftCard} disabled={busy} onClick={() => void openCloudDraft(draft.id)}>
+                    <span className="min-w-0">
+                      <span className="flex flex-wrap items-center gap-2">
+                        <span className="break-words text-sm font-medium">{draft.title || 'Untitled draft'}</span>
+                        {draft.published && <span className="rounded-full bg-neutral-100 px-2 py-0.5 text-xs text-neutral-600 dark:bg-neutral-800 dark:text-neutral-300">Published</span>}
+                      </span>
+                      <span className="mt-1 block text-xs text-neutral-500 dark:text-neutral-400">
+                        Last saved <time dateTime={draft.updatedAt}>{new Date(draft.updatedAt).toLocaleDateString('en-AU', { day: 'numeric', month: 'short', year: 'numeric' })}</time>
+                      </span>
+                    </span>
+                    <span aria-hidden="true" className="shrink-0 text-xs font-medium text-neutral-500 group-hover:text-neutral-900 dark:text-neutral-400 dark:group-hover:text-neutral-100">Open →</span>
+                  </button>
+                </li>
+              ))}
+            </ul>}
+            {cursor && <button type="button" className={button} disabled={busy} onClick={() => void listCloudDrafts(cursor)}>Load more drafts</button>}
+          </section>
+        )}
+        {drafts && (
+          <section aria-labelledby="github-drafts-heading" className="space-y-3 rounded-lg border border-neutral-200 bg-neutral-50 p-4 dark:border-neutral-800 dark:bg-neutral-950">
+            <div>
+              <h2 id="github-drafts-heading" className="text-sm font-semibold">GitHub preview drafts</h2>
+              <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">Open pull requests created for blog previews.</p>
+            </div>
+            {drafts.length === 0 && <p className="text-sm text-neutral-500 dark:text-neutral-400">No open GitHub preview drafts found.</p>}
+            {drafts.length > 0 && <ul className="space-y-2">
+              {drafts.map((draft) => (
+                <li key={draft.number}>
+                  <button type="button" className={draftCard} disabled={busy} onClick={() => void openDraft(draft)}>
+                    <span className="min-w-0">
+                      <span className="block break-words text-sm font-medium">{draft.title}</span>
+                      <span className="mt-1 block break-words text-xs text-neutral-500 dark:text-neutral-400">{draft.slug} · PR #{draft.number}</span>
+                    </span>
+                    <span aria-hidden="true" className="shrink-0 text-xs font-medium text-neutral-500 group-hover:text-neutral-900 dark:text-neutral-400 dark:group-hover:text-neutral-100">Open →</span>
+                  </button>
+                </li>
+              ))}
+            </ul>}
+          </section>
         )}
       </section>
       {store.current.version && !lockedAt && <button type="button" className={button} disabled={busy} onClick={() => void deleteDraft()}>Delete saved draft</button>}
@@ -606,11 +703,33 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
           </div>
           {tagError && <p role="alert" className="text-sm text-red-600">{tagError}</p>}
         </fieldset>
-        <label className="block text-sm">Cat image (PNG, JPEG or WebP; up to 2 MB)
-          <input type="file" accept="image/png,image/jpeg,image/webp" className={input} onChange={(e) => void upload(e.target.files?.[0])} />
-        </label>
-        {fields.image && <p className="text-sm">Image selected; it will be saved as <code>{imageUrl}</code>.</p>}
-        <button type="button" className={button} onClick={insertImage}>Insert cat image</button>
+        <div className="space-y-3">
+          <label className="block text-sm">Image type
+            <select className={input} value={imageKind} onChange={(e) => setImageKind(e.target.value === 'other' ? 'other' : 'cat')}>
+              <option value="cat">Cat (/meow/blog/)</option>
+              <option value="other">Other (/inserts/)</option>
+            </select>
+          </label>
+          <label className="block text-sm">Add image (PNG, JPEG, WebP or SVG; up to 2 MB each, 10 per post)
+            <input type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml,.svg" className={input} onChange={(e) => {
+              const file = e.target.files?.[0]
+              e.target.value = ''
+              void upload(file)
+            }} />
+          </label>
+          <p className="text-xs text-neutral-500 dark:text-neutral-400">Each image is added to the end of the article. Upload the same filename and type to replace it.</p>
+          {fields.images.length > 0 && <ul className="space-y-2">
+            {fields.images.map((image) => (
+              <li key={`${image.kind}:${image.name ?? 'legacy'}`} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-neutral-200 p-3 dark:border-neutral-700">
+                <span className="min-w-0 break-all text-sm"><code>{draftImageUrl(image.name, fields.slug, image.kind)}</code></span>
+                <span className="flex gap-2">
+                  <button type="button" className={button} onClick={() => insertImage(image)}>Insert again</button>
+                  <button type="button" className={button} onClick={() => removeImage(image)}>Remove</button>
+                </span>
+              </li>
+            ))}
+          </ul>}
+        </div>
         <label className="block text-sm">Article (Markdown and static image tags)
           <textarea ref={textarea} className={`${input} font-mono`} rows={20} maxLength={100000} value={fields.body} onChange={(e) => update('body', e.target.value)} />
         </label>
@@ -618,7 +737,7 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
       <section aria-label="Article preview" className="space-y-2">
         <h2 className="font-semibold">Writing preview</h2>
         {fields.body.trim() && renderError && <p role="alert" className="text-sm text-red-600">{renderError}</p>}
-        <WritingPreview body={fields.body} imageUrl={imageUrl} image={fields.image} />
+        <WritingPreview body={fields.body} images={previewImages} />
         <button type="button" className={button} disabled={busy || Boolean(lockedAt) || published} onClick={() => void preview()}>{number ? 'Update Vercel Preview' : 'Create Vercel Preview'}</button>
         <p className="text-sm text-neutral-500 dark:text-neutral-400">
           {number ? 'Commits changes to the existing GitHub branch.' : 'Creates a GitHub branch and pull request without publishing the post.'}

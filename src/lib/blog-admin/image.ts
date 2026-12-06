@@ -1,7 +1,10 @@
-export function imageType(name: string): 'png' | 'jpeg' | 'webp' | null {
+export type ImageKind = 'cat' | 'other'
+
+export function imageType(name: string): 'png' | 'jpeg' | 'webp' | 'svg+xml' | null {
   if (/\.png$/i.test(name)) return 'png'
   if (/\.jpe?g$/i.test(name)) return 'jpeg'
   if (/\.webp$/i.test(name)) return 'webp'
+  if (/\.svg$/i.test(name)) return 'svg+xml'
   return null
 }
 
@@ -12,16 +15,28 @@ export function validImageName(name: unknown): name is string {
   try { encodeURIComponent(name); return true } catch { return false }
 }
 
-export function imagePath(name: string | null, slug: string): string {
-  if (name === null) return `public/meow/blog-${slug}.png`
+export function imagePath(name: string | null, slug: string, kind: ImageKind = 'cat'): string {
+  if (name === null) {
+    if (kind !== 'cat') throw new Error('Invalid image filename.')
+    return `public/meow/blog-${slug}.png`
+  }
   if (!validImageName(name)) throw new Error('Invalid image filename.')
-  return `public/meow/blog/${name}`
+  return `public/${kind === 'cat' ? 'meow/blog' : 'inserts'}/${name}`
 }
 
-export function imageUrl(name: string | null, slug: string): string {
-  return name === null ? `/meow/blog-${slug}.png` : `/meow/blog/${encodeURIComponent(name)}`
+export function imageUrl(name: string | null, slug: string, kind: ImageKind = 'cat'): string {
+  return name === null ? `/meow/blog-${slug}.png` : `/${kind === 'cat' ? 'meow/blog' : 'inserts'}/${encodeURIComponent(name)}`
 }
 
-export function oraclePath(name: string | null): string | null {
-  return name && /^[MS].*\.png$/i.test(name) ? `public/meow/oracle/${name.slice(0, -4)}.webp` : null
+export function imageTag(name: string | null, slug: string, kind: ImageKind = 'cat'): string {
+  const alt = (name ?? `blog-${slug}.png`).replace(/&/g, '&amp;')
+  return `<img src="${imageUrl(name, slug, kind)}" alt="${alt}" className="mx-auto block w-120 max-w-full h-auto" />`
+}
+
+export function insertUploadedImage(body: string, name: string | null, slug: string, kind: ImageKind): string {
+  return `${body}${body ? '\n\n' : ''}${imageTag(name, slug, kind)}`
+}
+
+export function oraclePath(name: string | null, kind: ImageKind = 'cat'): string | null {
+  return kind === 'cat' && name && /^[MS].*\.png$/i.test(name) ? `public/meow/oracle/${name.slice(0, -4)}.webp` : null
 }

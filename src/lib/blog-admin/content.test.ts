@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
+import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import matter from 'gray-matter'
 import { postSource, validateBody, validateDraft } from './content'
-import { imagePath, imageUrl, oraclePath, validImageName } from './image'
+import { imagePath, imageUrl, insertUploadedImage, oraclePath, validImageName } from './image'
 import { optimizeCatOracleImage } from '../cat-oracle-image'
+import { validateSvg } from './svg'
 import sharp from 'sharp'
 
 const draft = {
@@ -37,6 +39,27 @@ test('rejects invalid slugs and calendar dates', () => {
   assert.throws(() => validateDraft({ ...draft, date: '2026-02-30' }), /date/)
 })
 
+test('appends an uploaded image using its filename and responsive styling', async () => {
+  const url = imageUrl('My cat.png', 'post')
+  const body = insertUploadedImage('# Hello', 'My cat.png', 'post', 'cat')
+  assert.equal(body, '# Hello\n\n<img src="/meow/blog/My%20cat.png" alt="My cat.png" className="mx-auto block w-120 max-w-full h-auto" />')
+  assert.equal(insertUploadedImage('', 'a&b.svg', 'post', 'other'), '<img src="/inserts/a%26b.svg" alt="a&amp;b.svg" className="mx-auto block w-120 max-w-full h-auto" />')
+  await validateBody(body, url)
+})
+
+test('accepts static SVG diagrams and rejects executable or external content', async () => {
+  validateSvg(await readFile(join('public', 'inserts', 'EVALUATOR_OPTIMISED_WORKFLOW.svg')))
+  const svg = (content: string) => Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg">${content}</svg>`)
+  validateSvg(svg('<defs><linearGradient id="a"><stop offset="0" /></linearGradient></defs><rect fill="url(#a)"/>'))
+  validateSvg(svg(`<rect fill="url( '#a' )" stroke='url( "#a" )'/>`))
+  assert.throws(() => validateSvg(svg('<script>alert(1)</script>')), /unsupported element/)
+  assert.throws(() => validateSvg(svg('<rect onload="alert(1)" />')), /unsupported attribute/)
+  assert.throws(() => validateSvg(svg('<rect fill="url(https://example.com/a)" />')), /external/)
+  assert.throws(() => validateSvg(svg(`<rect style="fill:url('#a');filter:url('https://example.com/a')" />`)), /external/)
+  assert.throws(() => validateSvg(svg('<use href="https://example.com/a" />')), /local/)
+  assert.throws(() => validateSvg(Buffer.from('<!DOCTYPE svg><svg xmlns="http://www.w3.org/2000/svg"/>')), /doctype/)
+})
+
 test('generates the oracle WebP needed by an eligible upload', async () => {
   const image = await optimizeCatOracleImage(join('public', 'meow', 'blog', 'M38.png')).toBuffer()
   const metadata = await sharp(image).metadata()
@@ -57,7 +80,7 @@ test('requires a real reference to the uploaded image, not just text in a code b
   const path = '/meow/blog-a-new-post.png'
   await validateBody(`![Cat](${path})`, path)
   await validateBody(`<img src="${path}" alt="Cat" />`, path)
-  await assert.rejects(validateBody(`\`\`\`\n${path}\n\`\`\``, path), /Insert the uploaded cat image/)
+  await assert.rejects(validateBody(`\`\`\`\n${path}\n\`\`\``, path), /Insert the uploaded image/)
   const encoded = imageUrl('My cat.png', 'post')
   await validateBody(`<img src="${encoded}" alt="Cat" />`, encoded)
   await validateBody(`![Cat](${encoded})`, encoded)

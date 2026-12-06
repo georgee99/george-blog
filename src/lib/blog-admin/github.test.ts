@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { listDrafts, loadDraft, previewStatus, publishDraft, savePreview } from './github'
+import { listDrafts, loadDraft, loadDraftImage, previewStatus, publishDraft, savePreview } from './github'
 import type { BlogDraft } from './content'
 
 const sha = 'a'.repeat(40)
@@ -82,7 +82,7 @@ test('preview creates one commit containing both files, then its branch and PR',
     throw new Error(`Unexpected request: ${path}`)
   })
   try {
-    const result = await savePreview('test', draft, Buffer.from('image'), null, null)
+    const result = await savePreview('test', draft, [{ image: Buffer.from('image'), name: null, kind: 'cat', optimized: null }])
     assert.equal(result.number, 12)
     assert.deepEqual(writes.map((entry) => entry.path.split('/').slice(-2).join('/')), [
       'git/blobs', 'git/trees', 'git/commits', 'git/refs', 'george-blog/pulls',
@@ -102,7 +102,7 @@ test('updating a preview rejects a branch that changed after it was reviewed', a
     throw new Error(`Unexpected request: ${path}`)
   })
   try {
-    await assert.rejects(savePreview('test', draft, Buffer.from('image'), null, null, 12, 'b'.repeat(40)), /branch changed/)
+    await assert.rejects(savePreview('test', draft, [{ image: Buffer.from('image'), name: null, kind: 'cat', optimized: null }], 12, 'b'.repeat(40)), /branch changed/)
     assert.equal(writes, 0)
   } finally { restore() }
 })
@@ -124,13 +124,92 @@ test('preview commits the original filename and matching optimized oracle image'
     throw new Error(`Unexpected request: ${path}`)
   })
   try {
-    await savePreview('test', draft, Buffer.from('image'), 'M40.png', Buffer.from('oracle'))
+    await savePreview('test', draft, [{ image: Buffer.from('image'), name: 'M40.png', kind: 'cat', optimized: Buffer.from('oracle') }])
     const tree = writes.find((item) => item.path.endsWith('/git/trees'))?.body as { tree: Array<{ path: string }> }
     assert.deepEqual(tree.tree.map((item) => item.path), [
       'content/posts/post.mdx', 'public/meow/blog/M40.png', 'public/meow/oracle/M40.webp',
     ])
-    await assert.rejects(savePreview('test', draft, Buffer.from('image'), 'M40.png', null), /oracle image/)
+    await assert.rejects(savePreview('test', draft, [{ image: Buffer.from('image'), name: 'M40.png', kind: 'cat', optimized: null }]), /oracle image/)
   } finally { restore() }
+})
+
+test('creates a preview with a cat and an SVG diagram in one commit', async () => {
+    let tree: { tree: Array<{ path: string }> } | undefined
+    const restore = mockGithub((path, method, body) => {
+      if (path.includes('/contents/')) return new Error('not found')
+      if (path.endsWith('/git/ref/heads/main')) return { object: { sha } }
+      if (path.endsWith(`/git/commits/${sha}`)) return { tree: { sha: 'base-tree' } }
+      if (path.endsWith('/git/blobs') && method === 'POST') return { sha: 'blob' }
+      if (path.endsWith('/git/trees')) { tree = body as typeof tree; return { sha: 'tree' } }
+      if (path.endsWith('/git/commits')) return { sha: 'next-sha' }
+      if (path.endsWith('/git/refs')) return { ref: 'created' }
+      if (path.endsWith('/pulls')) return pull
+      throw new Error(`Unexpected request: ${path}`)
+    })
+    try {
+      await savePreview('test', draft, [
+        { image: Buffer.from('cat'), name: 'M40.png', kind: 'cat', optimized: Buffer.from('oracle') },
+        { image: Buffer.from('diagram'), name: 'workflow.svg', kind: 'other', optimized: null },
+      ])
+      assert.deepEqual(tree?.tree.map((item) => item.path), [
+        'content/posts/post.mdx', 'public/meow/blog/M40.png', 'public/meow/oracle/M40.webp', 'public/inserts/workflow.svg',
+      ])
+    } finally { restore() }
+})
+
+test('removes dropped images from an updated preview and protects its reviewed SHA', async () => {
+    let tree: { tree: Array<{ path: string; sha: string | null }> } | undefined
+    const restore = mockGithub((path, method, body) => {
+      if (path.includes('/contents/')) return new Error('not found')
+      if (path.endsWith('/pulls/12')) return pull
+      if (path.includes('/pulls/12/files')) return [
+        { filename: 'content/posts/post.mdx', status: 'added' },
+        { filename: 'public/meow/blog/M40.png', status: 'added' },
+        { filename: 'public/meow/oracle/M40.webp', status: 'added' },
+        { filename: 'public/inserts/old.svg', status: 'added' },
+      ]
+      if (path.endsWith(`/git/commits/${sha}`)) return { tree: { sha: 'base-tree' } }
+      if (path.endsWith('/git/blobs') && method === 'POST') return { sha: 'blob' }
+      if (path.endsWith('/git/trees')) { tree = body as typeof tree; return { sha: 'tree' } }
+      if (path.endsWith('/git/commits')) return { sha: 'next-sha' }
+      if (path.includes('/git/refs/heads/') && method === 'PATCH') return {}
+      throw new Error(`Unexpected request: ${path}`)
+    })
+
+    try {
+      const images = [{ image: Buffer.from('cat'), name: 'M40.png', kind: 'cat' as const, optimized: Buffer.from('oracle') }]
+      await assert.rejects(savePreview('test', draft, images, 12, 'b'.repeat(40)), /branch changed/)
+      await savePreview('test', draft, images, 12, sha)
+      assert.deepEqual(tree?.tree.find((item) => item.path === 'public/inserts/old.svg'), {
+        path: 'public/inserts/old.svg', mode: '100644', type: 'blob', sha: null,
+      })
+    } finally { restore() }
+})
+
+test('recovers multi-image previews one image at a time', async () => {
+      const source = '---\ntitle: Post\ndate: 2026-12-06\ndescription: Description\ntags: []\n---\n\nHello\n'
+      const restore = mockGithub((path) => {
+        if (path.endsWith('/pulls/12')) return pull
+        if (path.includes('/pulls/12/files')) return [
+          { filename: 'content/posts/post.mdx', status: 'added' },
+          { filename: 'public/meow/blog/cat.png', status: 'added' },
+          { filename: 'public/inserts/chart.svg', status: 'added' },
+        ]
+        if (path.includes('/contents/content/posts/post.mdx?ref=')) return { sha: 'post-blob' }
+        if (path.includes('/contents/public/meow/blog/cat.png?ref=')) return { sha: 'cat-blob' }
+        if (path.includes('/contents/public/inserts/chart.svg?ref=')) return { sha: 'chart-blob' }
+        if (path.endsWith('/git/blobs/post-blob')) return { encoding: 'base64', content: Buffer.from(source).toString('base64'), size: source.length }
+        if (path.endsWith('/git/blobs/cat-blob')) return { encoding: 'base64', content: Buffer.from('cat').toString('base64'), size: 3 }
+        if (path.endsWith('/git/blobs/chart-blob')) return { encoding: 'base64', content: Buffer.from('chart').toString('base64'), size: 5 }
+        throw new Error(`Unexpected request: ${path}`)
+      })
+      try {
+        const restored = await loadDraft('test', 12, 'post')
+        assert.deepEqual(restored.images, [{ name: 'cat.png', kind: 'cat' }, { name: 'chart.svg', kind: 'other' }])
+        assert.equal((await loadDraftImage('test', 12, 'post', sha, 'public/inserts/chart.svg')).image, 'data:image/svg+xml;base64,Y2hhcnQ=')
+        await assert.rejects(loadDraftImage('test', 12, 'post', 'b'.repeat(40), 'public/inserts/chart.svg'), /branch changed/)
+        await assert.rejects(loadDraftImage('test', 12, 'post', sha, 'public/inserts/other.svg'), /not found/)
+      } finally { restore() }
 })
 
 test('rejects case-insensitive image filename collisions on main', async () => {
@@ -141,7 +220,7 @@ test('rejects case-insensitive image filename collisions on main', async () => {
     throw new Error(`Unexpected request: ${path}`)
   })
   try {
-    await assert.rejects(savePreview('test', draft, Buffer.from('image'), 'cat.png', null, undefined, undefined, () => { writeStarted = true }), /already exists/)
+    await assert.rejects(savePreview('test', draft, [{ image: Buffer.from('image'), name: 'cat.png', kind: 'cat', optimized: null }], undefined, undefined, () => { writeStarted = true }), /already exists/)
     assert.equal(writeStarted, false)
   } finally { restore() }
 })
@@ -189,8 +268,8 @@ test('recovers a named WebP draft with its original filename and format', async 
   })
   try {
     const restored = await loadDraft('test', 12, 'post')
-    assert.equal(restored.imageName, 'cat.webp')
-    assert.equal(restored.image, 'data:image/webp;base64,aW1hZ2U=')
+    assert.deepEqual(restored.images, [{ name: 'cat.webp', kind: 'cat' }])
+    assert.equal((await loadDraftImage('test', 12, 'post', sha, 'public/meow/blog/cat.webp')).image, 'data:image/webp;base64,aW1hZ2U=')
   } finally { restore() }
 })
 
@@ -228,7 +307,8 @@ test('lists and reloads a draft from its immutable branch commit', async () => {
     const restored = await loadDraft('test', 12, 'post')
     assert.equal(restored.draft.date, '2026-12-06')
     assert.equal(restored.draft.body, 'Hello\n')
-    assert.equal(restored.image, 'data:image/png;base64,aW1hZ2U=')
+    assert.deepEqual(restored.images, [{ name: null, kind: 'cat' }])
+    assert.equal((await loadDraftImage('test', 12, 'post', sha, 'public/meow/blog-post.png')).image, 'data:image/png;base64,aW1hZ2U=')
     assert.equal(restored.sha, sha)
   } finally { restore() }
 })

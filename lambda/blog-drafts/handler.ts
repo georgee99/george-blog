@@ -35,12 +35,34 @@ function validateValue(value: unknown, id: string) {
   const fields = object(data.fields)
   const imageKey = fields.imageKey
   const imageName = fields.imageName ?? null
+  const keyPattern = new RegExp(`^images/${id}/[0-9a-f]{64}$`)
+  let images: Array<{ name: string | null; kind: 'cat' | 'other'; key: string }> | undefined
+  if (fields.images !== undefined) {
+    if (!Array.isArray(fields.images) || fields.images.length > 10) throw new RequestError('Invalid draft images.', 400)
+    const seen = new Set<string>()
+    images = fields.images.map((item) => {
+      const image = object(item)
+      if (!(image.name === null || (checkString(image.name, 200) && image.name.length > 0 &&
+          new TextEncoder().encode(image.name).length <= 200 && !/[<>:"/\\|?*\x00-\x1f]/.test(image.name) &&
+          !/[. ]$/.test(image.name) && !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(image.name) &&
+          /\.(?:png|jpe?g|webp|svg)$/i.test(image.name))) ||
+          !(image.kind === 'cat' || image.kind === 'other') ||
+          (image.name === null && image.kind !== 'cat') ||
+          typeof image.key !== 'string' || !keyPattern.test(image.key)) {
+        throw new RequestError('Invalid draft image.', 400)
+      }
+      const identity = `${image.kind}:${image.name?.normalize('NFC').toLowerCase() ?? ''}`
+      if (seen.has(identity)) throw new RequestError('Duplicate image filename.', 400)
+      seen.add(identity)
+      return { name: image.name, kind: image.kind, key: image.key }
+    })
+  }
   if (!checkString(fields.title, 200) || !checkString(fields.slug, 64) ||
       !checkString(fields.date, 32) || !checkString(fields.description, 500) ||
       !checkString(fields.body, 100000) || !Array.isArray(fields.tags) ||
       fields.tags.length > 20 || fields.tags.some((tag) => !checkString(tag, 50)) ||
-      !(imageName === null || (checkString(imageName, 200) && imageName.length > 0 && !/[\/\\\x00-\x1f]/.test(imageName))) ||
-      !(imageKey === null || (typeof imageKey === 'string' && new RegExp(`^images/${id}/[0-9a-f]{64}$`).test(imageKey))) ||
+      (images === undefined && (!(imageName === null || (checkString(imageName, 200) && imageName.length > 0 && !/[\/\\\x00-\x1f]/.test(imageName))) ||
+      !(imageKey === null || (typeof imageKey === 'string' && keyPattern.test(imageKey))))) ||
       !(data.number === null || (Number.isSafeInteger(data.number) && Number(data.number) > 0)) ||
       !checkString(data.savedFields, 1000000) || !checkString(data.savedSha, 40) ||
       !(data.savedSha === '' || /^[0-9a-f]{40}$/.test(data.savedSha)) ||
@@ -48,9 +70,17 @@ function validateValue(value: unknown, id: string) {
     throw new RequestError('Invalid draft data.', 400)
   }
   return {
-    fields: { title: fields.title, slug: fields.slug, date: fields.date, description: fields.description, tags: fields.tags, body: fields.body, imageName, imageKey },
+    fields: {
+      title: fields.title, slug: fields.slug, date: fields.date, description: fields.description, tags: fields.tags, body: fields.body,
+      ...(images === undefined ? { imageName, imageKey } : { images }),
+    },
     number: data.number, savedFields: data.savedFields, savedSha: data.savedSha, published: data.published,
   }
+}
+
+function imageKeys(fields: ReturnType<typeof validateValue>['fields']): string[] {
+  if ('images' in fields && fields.images) return fields.images.map((image) => image.key)
+  return 'imageKey' in fields && typeof fields.imageKey === 'string' ? [fields.imageKey] : []
 }
 
 function s3Status(error: unknown): number | undefined {
@@ -97,14 +127,15 @@ export async function handler(event: APIGatewayProxyEvent): Promise<APIGatewayPr
     const id = data.id
     const key = `drafts/${id}.json`
     if (data.action === 'image') {
-      if (typeof data.image !== 'string' || !/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(data.image)) {
+      if (typeof data.image !== 'string' || !/^data:image\/(?:png|jpeg|webp|svg\+xml);base64,[A-Za-z0-9+/]+={0,2}$/.test(data.image)) {
         throw new RequestError('Invalid image.', 400)
       }
       const [prefix, encoded] = data.image.split(',')
       const bytes = Buffer.from(encoded, 'base64')
-      const type = mediaType(bytes)
+      const type = prefix === 'data:image/svg+xml;base64' && /<svg(?:\s|>)/.test(bytes.toString('utf8'))
+        ? 'image/svg+xml' : mediaType(bytes)
       if (!bytes.length || bytes.length > maxImage || !type || prefix !== `data:${type};base64`) {
-        throw new RequestError('Choose a valid PNG, JPEG or WebP image no larger than 2 MB.', 400)
+        throw new RequestError('Choose a valid PNG, JPEG, WebP or SVG image no larger than 2 MB.', 400)
       }
       const imageKey = `images/${id}/${createHash('sha256').update(bytes).digest('hex')}`
       try {
@@ -114,7 +145,7 @@ export async function handler(event: APIGatewayProxyEvent): Promise<APIGatewayPr
       }
       return json(200, { imageKey })
     }
-    if (data.action === 'read') {
+    if (data.action === 'read' || data.action === 'read-image') {
       let result
       try { result = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key })) } catch (error) {
         if (s3Status(error) === 404) throw new RequestError('Draft not found.', 404)
@@ -124,9 +155,19 @@ export async function handler(event: APIGatewayProxyEvent): Promise<APIGatewayPr
       const record = JSON.parse(await result.Body.transformToString())
       if (record.deleted) throw new RequestError('Draft not found.', 404)
       const value = validateValue(record.value, id)
+      if (data.action === 'read-image') {
+        if (typeof data.version !== 'string' || data.version !== result.ETag) {
+          throw new RequestError('This draft changed elsewhere. Reopen it before loading images.', 409)
+        }
+        const keys = imageKeys(value.fields)
+        if (typeof data.imageKey !== 'string' || !keys.includes(data.imageKey)) throw new RequestError('Draft image not found.', 404)
+        const stored = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: data.imageKey }))
+        if (!stored.Body || !stored.ContentType) throw new Error('Draft image is incomplete.')
+        return json(200, { image: `data:${stored.ContentType};base64,${Buffer.from(await stored.Body.transformToByteArray()).toString('base64')}` })
+      }
       let image = ''
-      if (value.fields.imageKey) {
-        const stored = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: value.fields.imageKey as string }))
+      if ('imageKey' in value.fields && typeof value.fields.imageKey === 'string') {
+        const stored = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: value.fields.imageKey }))
         if (!stored.Body || !stored.ContentType) throw new Error('Draft image is incomplete.')
         image = `data:${stored.ContentType};base64,${Buffer.from(await stored.Body.transformToByteArray()).toString('base64')}`
       }
@@ -149,7 +190,9 @@ export async function handler(event: APIGatewayProxyEvent): Promise<APIGatewayPr
       } else if (data.action === 'complete') {
         if (typeof data.lockId !== 'string' || record.lockId !== data.lockId) throw new RequestError('Invalid operation lock.', 409)
         const value = validateValue(data.value, id)
-        if (value.fields.imageKey !== currentValue.fields.imageKey) throw new RequestError('Cannot change the image while completing an operation.', 400)
+        const images = 'images' in value.fields ? value.fields.images : value.fields.imageKey
+        const currentImages = 'images' in currentValue.fields ? currentValue.fields.images : currentValue.fields.imageKey
+        if (JSON.stringify(images) !== JSON.stringify(currentImages)) throw new RequestError('Cannot change images while completing an operation.', 400)
         updated = { value, updatedAt: new Date().toISOString(), revision: randomUUID() }
       } else {
         if (!record.lockId || typeof record.lockedAt !== 'string' || Date.now() - Date.parse(record.lockedAt) < 10 * 60 * 1000) {
@@ -178,9 +221,9 @@ export async function handler(event: APIGatewayProxyEvent): Promise<APIGatewayPr
         if (record.deleted) throw new RequestError('Draft not found.', 404)
         if (record.lockId) throw new RequestError('This draft has an operation in progress.', 409)
       }
-      if (value?.fields.imageKey) {
-        try { await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: value.fields.imageKey as string })) } catch (error) {
-          if (s3Status(error) === 404) throw new RequestError('The draft image has not been saved.', 400)
+      for (const imageKey of value ? imageKeys(value.fields) : []) {
+        try { await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: imageKey })) } catch (error) {
+          if (s3Status(error) === 404) throw new RequestError('A draft image has not been saved.', 400)
           throw error
         }
       }
