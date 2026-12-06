@@ -1,23 +1,20 @@
 import { mkdir, readdir } from "node:fs/promises";
 import { join, parse } from "node:path";
-import sharp from "sharp";
+import { optimizeCatOracleImage } from "../../src/lib/cat-oracle-image";
 
-const sourceDir = join(process.cwd(), "public", "meow");
-const outputDir = join(sourceDir, "oracle");
+const sourceDir = join(process.cwd(), "public", "meow", "blog");
+const outputDir = join(process.cwd(), "public", "meow", "oracle");
 const filenames = (await readdir(sourceDir)).filter((filename) => /^[MS].*\.png$/i.test(filename));
 
 if (filenames.length === 0) {
-  throw new Error("No M or S PNG images found in public/meow.");
+  throw new Error("No M or S PNG images found in public/meow/blog.");
 }
 
 await mkdir(outputDir, { recursive: true });
 
 for (const filename of filenames) {
   const output = join(outputDir, `${parse(filename).name}.webp`);
-  await sharp(join(sourceDir, filename))
-    .rotate()
-    .resize(768, 768, { fit: "inside", withoutEnlargement: true })
-    .webp({ quality: 80 })
+  await optimizeCatOracleImage(join(sourceDir, filename))
     .toFile(output);
 }
 

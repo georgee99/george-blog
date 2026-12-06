@@ -9,6 +9,7 @@ Update: The blog now contains AI
 
 - [Command palette](#command-palette)
 - [Admin area](#admin-area-admin)
+- [Writing new posts](#writing-new-posts)
 - [Comment and guestbook moderation](#comment-and-guestbook-moderation)
 - [RAG analytics](#rag-analytics)
 - [Environment variables](#environment-variables)
@@ -30,8 +31,39 @@ A private, single-administrator area for blog management. The public blog and `/
 
 - **Auth:** Auth.js (Google OAuth, signed JWT cookie sessions, 8h expiry). Only the Google account whose stable `sub` equals `ADMIN_GOOGLE_SUB` is authorised (never the email alone). If `ADMIN_GOOGLE_SUB` is unset, nobody can sign in.
 - **Protection is enforced on the server in two layers:** admin pages check the session, and every admin API handler independently calls `requireAdminApi()` (`src/lib/admin-auth.ts`): 401 when signed out, 403 for any other account. New admin APIs must follow this rule.
-- **Pages:** `/admin` (section tiles), `/admin/rag` (analytics overview, charts, filters, recent queries), `/admin/queries/<id>` (query detail), and `/admin/moderation` (comments and guestbook). Signed-out visitors are sent to `/admin/login`. Existing `/admin` links with analytics filters redirect to `/admin/rag`.
-- **Admin APIs:** `/api/admin/session`, `/api/admin/rag/summary`, `/api/admin/rag/queries`, `/api/admin/rag/queries/<id>`, and `/api/admin/moderation`. They proxy to AWS from the server; AWS API keys never reach the browser.
+- **Pages:** `/admin` (section tiles), `/admin/rag` (analytics overview, charts, filters, recent queries), `/admin/queries/<id>` (query detail), `/admin/moderation` (comments and guestbook), and `/admin/blog` (new posts). Signed-out visitors are sent to `/admin/login`. Existing `/admin` links with analytics filters redirect to `/admin/rag`.
+- **Admin APIs:** `/api/admin/session`, `/api/admin/rag/summary`, `/api/admin/rag/queries`, `/api/admin/rag/queries/<id>`, `/api/admin/moderation`, `/api/admin/blog` and `/api/admin/blog/drafts`. Server-side proxies keep AWS API keys out of the browser.
+
+## Writing new posts
+
+`/admin/blog` creates new posts only. Enter the metadata and Markdown, choose existing tags or add new ones, upload a cat image and use **Insert cat image** to place its MDX tag. Tag suggestions come from the post files bundled with this deployment, including unpublished posts. The writing preview updates as you type and sanitizes HTML; it supports Markdown, GFM and static `<img>` tags, but not arbitrary MDX components, JavaScript expressions or imports. The article preview on Vercel is the definitive rendering. Images must be PNG, JPEG or WebP, up to 2 MB, with a matching, safe filename extension. They retain their filename and format under `public/meow/blog/`. Existing filenames cannot be overwritten, including case-only variations. Slugs and image filenames cannot be changed after creating a preview. Older drafts continue using their original generated paths.
+
+Drafts, including incomplete drafts, autosave to a private S3 bucket after a short pause. **Find saved drafts** opens them from any device. Watch the save status and keep the page open or copy your work if saving fails. If another tab changes the same draft, saving stops instead of overwriting it; copy your changes before reopening the saved draft. **Find GitHub preview drafts** recovers pull-request drafts separately; update their preview after recovery before publishing.
+
+**Create Vercel Preview** first saves the draft, then commits the post and image together to a new `blog-admin/` branch and opens a pull request. For PNG filenames beginning with `M` or `S`, it also commits a matching optimized WebP, so the image joins the cat oracle. **Update Vercel Preview** commits changes to that branch. A preview is marked ready only when GitHub reports a successful Vercel deployment for its current commit. Preview deployments may be accessible to others according to your Vercel protection settings; they are not a private draft store.
+
+**Publish** confirms, then merges the pull request only if the saved draft matches its reviewed, ready preview and the branch adds exactly the post, its image and any required oracle WebP. GitHub branch rules and checks still apply. The normal main-branch deployment and subscriber notification workflow run after the merge; creating a preview does not notify subscribers. The draft stays saved after publication.
+
+GitHub operations lock the saved draft so another device cannot change it during preview or publish. If the operation cannot be confirmed, check GitHub for a created branch, pull request, commit or merge **before retrying**. After 10 minutes, open the saved draft and use **Recover locked draft**; if a pull request was created or changed, recover it with **Find GitHub preview drafts** and update its preview. Do not retry an uncertain publish without checking whether it already merged.
+
+Deleting a saved draft requires confirmation and does not delete its GitHub branch or pull request. Deletion hides the current draft; earlier versions and uploaded images remain in S3. There is no automatic expiry. S3 versioning and retained images incur ongoing storage costs; permanently removing them requires an explicit S3 version/image cleanup.
+
+### Draft storage setup
+
+1. Generate a dedicated random key locally, for example `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`. Never share or commit it. Set the same `BLOG_DRAFTS_API_KEY` as a GitHub repository Actions secret and as a server-only Vercel production environment variable. For local development, set it in `.env.local`; never use a `NEXT_PUBLIC_` prefix.
+2. Deploy `lambda/blog-drafts` in `ap-southeast-2`, using the **Deploy Blog Drafts Lambda** workflow after merging or `npm run deploy` from that directory with the key in `.env.local`. The workflow also runs on main-branch changes to the service. The existing `AWS_DEPLOY_ROLE_ARN` OIDC role must be allowed to deploy the stack, including its S3 bucket, bucket policy, IAM role/`iam:PassRole`, Lambda, API Gateway key and usage plan, and Serverless deployment resources. Configure the secret and role permissions **before** the workflow runs.
+3. Set `BLOG_DRAFTS_API_URL` in Vercel and `.env.local` to the deployed HTTPS endpoint ending in `/blog-drafts` (including the API Gateway stage, for example `https://example.execute-api.ap-southeast-2.amazonaws.com/prod/blog-drafts`). Redeploy Vercel and restart the local server. Deploy the storage service before the updated site. Without the URL and key, saving fails visibly.
+4. With the authorised admin account, test incomplete-draft autosave, an image, reopening on a second device, simultaneous-edit conflict, preview readiness, and explicit deletion. Inspect GitHub before any preview or publish test: preview creates a branch and PR, and publishing merges to `main` and triggers subscriber notifications.
+
+The bucket blocks public access, encrypts objects, enforces HTTPS, versions objects and is retained on stack deletion/replacement. Draft JSON and images use separate prefixes. A retained bucket and its data must be removed manually if no longer wanted. API Gateway requires the dedicated key and Lambda checks it again; the Next.js endpoint checks the Google admin session and request origin. API keys are not a substitute for a dedicated authentication/authorization layer: anyone who obtains this key can call the gateway directly. Restrict access to Vercel and GitHub secrets, Lambda configuration and CloudFormation deployment data. To rotate the key, update the GitHub secret, deploy the stack, then update Vercel and redeploy; draft operations fail until both match.
+
+### GitHub App setup
+
+Create a GitHub App installed only on this repository with repository **Contents: read and write**, **Pull requests: read and write**, and **Deployments: read-only** permissions (Metadata read is automatic). No user OAuth or webhook is needed. The GitHub App's write permissions cover the repository, not just posts; protect its key and the admin account accordingly. If permissions are changed after installation, approve the updated permissions for the installation.
+
+Set `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, and `GITHUB_APP_PRIVATE_KEY` in `.env.local` for local development and as server-only Vercel environment variables for production. The private key value is the complete multiline PEM including its header and footer; in `.env.local` wrap it in double quotes. In Vercel use a Secret variable. Never commit or expose the key, use a `NEXT_PUBLIC_` prefix, or put these publishing credentials in preview environments unnecessarily. Restart the local server or redeploy Vercel after changing configuration.
+
+Local tests can check the editor and API with mocks without pushing anything. A real Preview creates a GitHub branch and pull request and triggers Vercel; a real Publish merges into `main` and sends the subscriber workflow. Test publication only when that is intended. Vercel's Git integration and preview protection must permit the generated deployment; branch protection or merge settings can block publication.
 
 ## Comment and guestbook moderation
 
@@ -162,9 +194,16 @@ Notes:
 ### Cat oracle images
 
 The cat oracle uses pre-generated WebP images to avoid optimizing its PNGs on
-request. After adding or changing an M- or S-prefixed PNG in `public/meow`, run
+request. The admin editor generates the matching WebP automatically. After
+manually adding or changing an M- or S-prefixed PNG in `public/meow/blog`, run
 `npm run optimize-cat-oracle` and commit the resulting files in
-`public/meow/oracle` with the original PNGs.
+`public/meow/oracle` with the original PNGs. The old URLs for the moved PNGs
+redirect to their new locations.
+
+Moving the existing post image references makes the affected RAG embedding
+hashes stale. The stored chunk text has the new URLs, but the vectors have not
+been regenerated. When ready, run `npm run build-embeddings` with the configured
+OpenAI credentials; it will re-embed the changed posts and may incur API costs.
 
 ### Additional admin dashboards
 

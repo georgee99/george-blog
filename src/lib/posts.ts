@@ -34,6 +34,17 @@ export function getAllPosts(): PostMeta[] {
     .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
 }
 
+export function getAllPostTags(): string[] {
+  const tags = new Map<string, string>();
+  for (const slug of getPostSlugs()) {
+    for (const rawTag of readPostMeta(slug).tags) {
+      const tag = rawTag.trim();
+      if (tag && !tags.has(tag.toLowerCase())) tags.set(tag.toLowerCase(), tag);
+    }
+  }
+  return [...tags.values()].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+}
+
 export function getRelatedPosts(current: PostMeta, posts: PostMeta[]): PostMeta[] {
   const tags = new Set(current.tags.map((tag) => tag.toLowerCase()));
   const seen = new Set<string>();

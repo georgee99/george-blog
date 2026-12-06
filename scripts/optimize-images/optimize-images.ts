@@ -19,8 +19,8 @@ const variants: Variant[] = [
 ];
 
 const args = process.argv.slice(2);
-// e.g. --input meow/M7.png  (relative to public/)
-const inputArg = args[args.indexOf('--input') + 1] ?? 'meow/M7.png';
+// e.g. --input meow/blog/M7.png  (relative to public/)
+const inputArg = args[args.indexOf('--input') + 1] ?? 'meow/blog/M7.png';
 const inputPath = path.join(publicDir, inputArg);
 
 if (!fs.existsSync(inputPath)) {
@@ -30,7 +30,8 @@ if (!fs.existsSync(inputPath)) {
 
 const ext = path.extname(inputArg);
 const base = path.basename(inputArg, ext);
-const dir = path.dirname(inputArg);
+// The default newsletter variants retain their existing public URLs.
+const dir = args.length === 0 ? 'meow' : path.dirname(inputArg);
 
 console.log(`Processing: ${inputPath}`);
 
