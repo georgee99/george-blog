@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { validateBlogPreview } from '@/app/admin/blog/actions'
 import WritingPreview from '@/components/writing-preview'
+import CatCutout from '@/components/cat-cutout'
 import { tagKey, tagOptions } from '@/lib/blog-admin/tags'
 import { imagePath, imageTag, imageType, imageUrl as draftImageUrl, insertUploadedImage, MAX_IMAGE_BYTES, validImageName, type ImageKind } from '@/lib/blog-admin/image'
 import { storedImages, type StoredDraft, type StoredDraftResult } from '@/lib/blog-admin/drafts'
@@ -296,27 +297,27 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
     setError('')
   }
 
-  async function upload(file: File | undefined) {
-    if (!file) return
+  async function upload(file: File | undefined, kind: ImageKind = imageKind): Promise<boolean> {
+    if (!file) return false
     if (file.size > MAX_IMAGE_BYTES || !file.size) {
       setError('Choose an image no larger than 15 MB.')
-      return
+      return false
     }
     const type = imageType(file.name)
     if (!validImageName(file.name) || !type || (file.type && `image/${type}` !== file.type)) {
       setError('Use a valid PNG, JPEG, WebP or SVG filename matching the image format.')
-      return
+      return false
     }
-    const existing = fields.images.find((image) => image.kind === imageKind &&
+    const existing = fields.images.find((image) => image.kind === kind &&
       image.name?.normalize('NFC').toLowerCase() === file.name.normalize('NFC').toLowerCase())
     if (existing && existing.name !== file.name) {
       setError('An image with this filename already exists. Choose a different filename.')
-      return
+      return false
     }
-    if (existing && !window.confirm(`Replace ${file.name}? Existing article references will use the new image.`)) return
+    if (existing && !window.confirm(`Replace ${file.name}? Existing article references will use the new image.`)) return false
     if (!existing && fields.images.length >= 10) {
       setError('A post can have at most 10 images.')
-      return
+      return false
     }
     setBusy(true)
     try {
@@ -329,18 +330,20 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
         }
       }
       const sha256 = await sha256Hex(buffer)
-      const body = existing ? fields.body : insertUploadedImage(fields.body, file.name, fields.slug, imageKind)
+      const body = existing ? fields.body : insertUploadedImage(fields.body, file.name, fields.slug, kind)
       if (body.length > 100_000) throw new Error('The article is too long to insert the image tag. Shorten it and try again.')
       const previewUrl = URL.createObjectURL(file)
       if (existing?.previewUrl.startsWith('blob:')) URL.revokeObjectURL(existing.previewUrl)
-      const image: EditorImage = { name: file.name, kind: imageKind, previewUrl, contentType: `image/${type}`, size: file.size, sha256, blob: file }
+      const image: EditorImage = { name: file.name, kind, previewUrl, contentType: `image/${type}`, size: file.size, sha256, blob: file }
       setFields((latest) => ({
         ...latest, body,
         images: existing ? latest.images.map((item) => item === existing ? image : item) : [...latest.images, image],
       }))
       setError('')
+      return true
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not read the image.')
+      return false
     } finally {
       setBusy(false)
     }
@@ -682,7 +685,6 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
           hasContent && currentSnapshot !== durableSnapshot ? 'Unsaved changes.' :
           saveState === 'saved' ? 'Draft saved.' : 'Drafts save automatically after you start writing.'}
       </p>
-      {published && <p role="status">Published. The production deployment and subscriber workflow will run normally. This saved draft remains available until deleted.</p>}
       {lockedAt && <div className="space-y-2"><p className="text-sm">Check GitHub before recovering. The lock can be removed 10 minutes after the operation began.</p><button type="button" className={button} disabled={busy} onClick={() => void recoverLock()}>Recover locked draft</button></div>}
       {storageError && <p role="alert" className="text-sm text-red-600">{storageError}</p>}
       {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
@@ -788,6 +790,7 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
           {tagError && <p role="alert" className="text-sm text-red-600">{tagError}</p>}
         </fieldset>
         <div className="space-y-3">
+          <CatCutout key={store.current.id} onAccept={(file) => upload(file, 'cat')} setBusy={setBusy} />
           <label className="block text-sm">Add image (PNG, JPEG, WebP or SVG; up to 15 MB each, 10 per post)
             <input type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml,.svg" className={input} onChange={(e) => {
               const file = e.target.files?.[0]
@@ -841,6 +844,7 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
           </button>
         </section>
       )}
+      {published && <p role="status">Published. The production deployment and subscriber workflow will run normally. This saved draft remains available until deleted.</p>}
     </div>
   )
 }
