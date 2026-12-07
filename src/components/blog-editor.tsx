@@ -788,18 +788,18 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
           {tagError && <p role="alert" className="text-sm text-red-600">{tagError}</p>}
         </fieldset>
         <div className="space-y-3">
-          <label className="block text-sm">Image type
-            <select className={input} value={imageKind} onChange={(e) => setImageKind(e.target.value === 'other' ? 'other' : 'cat')}>
-              <option value="cat">Cat (/meow/blog/)</option>
-              <option value="other">Other (/inserts/)</option>
-            </select>
-          </label>
           <label className="block text-sm">Add image (PNG, JPEG, WebP or SVG; up to 15 MB each, 10 per post)
             <input type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml,.svg" className={input} onChange={(e) => {
               const file = e.target.files?.[0]
               e.target.value = ''
               void upload(file)
             }} />
+          </label>
+          <label className="block text-sm">Image type
+            <select className={input} value={imageKind} onChange={(e) => setImageKind(e.target.value === 'other' ? 'other' : 'cat')}>
+              <option value="cat">Cat (/meow/blog/)</option>
+              <option value="other">Other (/inserts/)</option>
+            </select>
           </label>
           <p className="text-xs text-neutral-500 dark:text-neutral-400">Each image is added to the end of the article. Upload the same filename and type to replace it.</p>
           {fields.images.length > 0 && <ul className="space-y-2">
