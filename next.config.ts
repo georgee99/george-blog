@@ -9,6 +9,7 @@ const securityHeaders = [
       "form-action 'self'",
       "frame-ancestors 'self'",
       "object-src 'none'",
+      "worker-src 'self' blob:",
       `script-src 'self' 'unsafe-inline'${
         process.env.NODE_ENV === "development" ? " 'unsafe-eval'" : ""
       }`,

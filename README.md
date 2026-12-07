@@ -32,11 +32,13 @@ A private, single-administrator area for blog management. The public blog and `/
 - **Auth:** Auth.js (Google OAuth, signed JWT cookie sessions, 8h expiry). Only the Google account whose stable `sub` equals `ADMIN_GOOGLE_SUB` is authorised (never the email alone). If `ADMIN_GOOGLE_SUB` is unset, nobody can sign in.
 - **Protection is enforced on the server in two layers:** admin pages check the session, and every admin API handler independently calls `requireAdminApi()` (`src/lib/admin-auth.ts`): 401 when signed out, 403 for any other account. New admin APIs must follow this rule.
 - **Pages:** `/admin` (section tiles), `/admin/rag` (analytics overview, charts, filters, recent queries), `/admin/queries/<id>` (query detail), `/admin/moderation` (comments and guestbook), and `/admin/blog` (new posts). Signed-out visitors are sent to `/admin/login`. Existing `/admin` links with analytics filters redirect to `/admin/rag`.
-- **Admin APIs:** `/api/admin/session`, `/api/admin/rag/summary`, `/api/admin/rag/queries`, `/api/admin/rag/queries/<id>`, `/api/admin/moderation`, `/api/admin/blog` and `/api/admin/blog/drafts`. Server-side proxies keep AWS API keys out of the browser.
+- **Admin APIs:** `/api/admin/session`, `/api/admin/rag/summary`, `/api/admin/rag/queries`, `/api/admin/rag/queries/<id>`, `/api/admin/moderation`, `/api/admin/blog`, `/api/admin/blog/drafts` and `/api/admin/blog/cat-cutout`. Server-side proxies keep API keys out of the browser.
 
 ## Writing new posts
 
 `/admin/blog` creates new posts only. Enter the metadata and Markdown, choose existing tags or add new ones, and upload up to 10 images, including at least one cat. Choose **Cat** or **Other** for each image: they retain their filenames under `public/meow/blog/` or `public/inserts/` respectively. Images must be PNG, JPEG, WebP or static SVG, up to 15 MB each, with a matching, safe filename extension. SVGs containing scripts, external resources or unsupported elements are rejected. Each image's MDX tag is appended automatically, with its filename as editable alt text and responsive sizing. Use **Insert again** to add another reference. Upload the same filename and category to replace an image; remove its references from the article before removing it from the draft. Existing filenames on `main` cannot be overwritten, including case-only variations. The slug cannot be changed after creating a preview. Older drafts continue using their original generated paths.
+
+To make a cat cutout, choose a HEIC/HEIF, JPEG, PNG or WebP photo (up to 30 MB) under **Create a cat cutout**, then choose **Remove background with OpenAI**. The browser converts and resizes the photo before sending it to the authenticated server, which sends it to OpenAI using the server-only `OPENAI_API_KEY`. Each request incurs OpenAI charges, including retries made by clicking again; image edits may alter the cat. Review the transparent PNG, choose a safe `.png` filename, and add or discard it. Only an accepted image enters the draft and is saved with the existing image workflow. Generated cutouts are not saved before acceptance and are lost when leaving or switching drafts. This requires image-model access and a Vercel function duration sufficient for processing; model availability, latency and pricing can change.
 
 Tag suggestions come from the post files bundled with this deployment, including unpublished posts. The writing preview updates as you type and sanitizes HTML; it supports Markdown, GFM and static `<img>` tags, but not arbitrary MDX components, JavaScript expressions or imports. The article preview on Vercel is the definitive rendering.
 
@@ -143,7 +145,7 @@ The ingest Lambda validates every field (whitelist, type and range checks, 32KB 
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
-| `OPENAI_API_KEY` | yes | RAG search (existing) |
+| `OPENAI_API_KEY` | yes | RAG search and optional admin cat cutouts |
 | `AUTH_SECRET` | yes | Signs session cookies. Generate with `npx auth secret` |
 | `AUTH_GOOGLE_ID` | yes | Google OAuth **Client ID** (ends `.apps.googleusercontent.com`) |
 | `AUTH_GOOGLE_SECRET` | yes | Google OAuth client secret |
