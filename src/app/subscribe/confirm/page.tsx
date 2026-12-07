@@ -19,7 +19,7 @@ export default async function ConfirmPage({
       <div className="max-w-md space-y-6">
         <div className="flex justify-center">
           <Image
-            src={isSuccess ? '/meow/M14.png' : '/meow/S15.png'}
+            src={isSuccess ? '/meow/blog/M14.png' : '/meow/blog/S15.png'}
             alt={isSuccess ? 'Celebration' : 'Something went wrong'}
             width={160}
             height={160}

@@ -9,12 +9,12 @@ export const metadata: Metadata = {
 };
 
 export default function MeowPage() {
-  const filenames = readdirSync(join(process.cwd(), "public", "meow"))
+  const filenames = readdirSync(join(process.cwd(), "public", "meow", "blog"))
     .filter((filename) => /^[MS].*\.png$/i.test(filename))
     .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }));
 
   if (filenames.length === 0) {
-    throw new Error("The cat oracle needs at least one M or S PNG in public/meow.");
+    throw new Error("The cat oracle needs at least one M or S PNG in public/meow/blog.");
   }
 
   const images = filenames.map((filename) => {

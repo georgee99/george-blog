@@ -65,14 +65,14 @@ export default function HomePage() {
             className="group mt-10 flex flex-row items-center gap-4 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-neutral-500"
           >
             <Image
-              src="/meow/S3.png"
+              src="/meow/blog/S3.png"
               alt=""
               width={168}
               height={16}
               className="mx-auto transition-transform group-hover:scale-105"
             />
             <Image
-              src="/meow/M2.png"
+              src="/meow/blog/M2.png"
               alt=""
               width={168}
               height={16}

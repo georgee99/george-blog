@@ -8,6 +8,11 @@ export const dynamic = 'force-dynamic'
 
 const sections = [
   {
+    href: '/admin/blog',
+    title: 'Write a blog',
+    description: 'Write and preview a new post before publishing.',
+  },
+  {
     href: '/admin/rag',
     title: 'RAG analytics',
     description: 'View search activity, performance and costs.',

@@ -1,0 +1,125 @@
+service: george-blog-drafts
+
+useDotenv: true
+
+provider:
+  name: aws
+  runtime: nodejs20.x
+  region: ${opt:region, 'ap-southeast-2'}
+  stage: ${opt:stage, 'prod'}
+  logRetentionInDays: 30
+  apiGateway:
+    apiKeys:
+      - name: blog-drafts-${sls:stage}
+        value: ${env:BLOG_DRAFTS_API_KEY}
+    usagePlan:
+      throttle:
+        burstLimit: 20
+        rateLimit: 10
+
+plugins:
+  - serverless-esbuild
+
+custom:
+  esbuild:
+    bundle: true
+    minify: false
+    sourcemap: true
+    platform: node
+    target: node20
+
+package:
+  individually: true
+
+functions:
+  drafts:
+    handler: handler.handler
+    description: Private blog draft storage
+    role: DraftsRole
+    timeout: 25
+    environment:
+      BLOG_DRAFTS_API_KEY: ${env:BLOG_DRAFTS_API_KEY}
+      BLOG_DRAFTS_BUCKET: !Ref DraftsBucket
+    events:
+      - http:
+          path: /blog-drafts
+          method: post
+          private: true
+
+resources:
+  Resources:
+    DraftsBucket:
+      Type: AWS::S3::Bucket
+      DeletionPolicy: Retain
+      UpdateReplacePolicy: Retain
+      Properties:
+        PublicAccessBlockConfiguration:
+          BlockPublicAcls: true
+          BlockPublicPolicy: true
+          IgnorePublicAcls: true
+          RestrictPublicBuckets: true
+        VersioningConfiguration:
+          Status: Enabled
+        BucketEncryption:
+          ServerSideEncryptionConfiguration:
+            - ServerSideEncryptionByDefault:
+                SSEAlgorithm: AES256
+        CorsConfiguration:
+          CorsRules:
+            - AllowedOrigins:
+                - https://georgeelz.blog
+                - https://www.georgeelz.blog
+                - https://*.vercel.app
+                - http://localhost:3000
+                - http://127.0.0.1:3000
+              AllowedMethods:
+                - GET
+                - PUT
+              AllowedHeaders:
+                - Content-Type
+              MaxAge: 3600
+
+    DraftsBucketPolicy:
+      Type: AWS::S3::BucketPolicy
+      Properties:
+        Bucket: !Ref DraftsBucket
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+            - Effect: Deny
+              Principal: '*'
+              Action: s3:*
+              Resource:
+                - !GetAtt DraftsBucket.Arn
+                - !Sub '${DraftsBucket.Arn}/*'
+              Condition:
+                Bool:
+                  aws:SecureTransport: 'false'
+
+    DraftsRole:
+      Type: AWS::IAM::Role
+      Properties:
+        AssumeRolePolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: lambda.amazonaws.com
+              Action: sts:AssumeRole
+        ManagedPolicyArns:
+          - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        Policies:
+          - PolicyName: access-blog-drafts
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action: s3:ListBucket
+                  Resource: !GetAtt DraftsBucket.Arn
+                - Effect: Allow
+                  Action:
+                    - s3:GetObject
+                    - s3:PutObject
+                  Resource:
+                    - !Sub '${DraftsBucket.Arn}/drafts/*'
+                    - !Sub '${DraftsBucket.Arn}/images/*'
