@@ -14,6 +14,9 @@ const value = {
 test('authenticated, versioned draft and image lifecycle', async () => {
   process.env.BLOG_DRAFTS_API_KEY = 'test-key'
   process.env.BLOG_DRAFTS_BUCKET = 'test-bucket'
+  process.env.AWS_REGION = 'ap-southeast-2'
+  process.env.AWS_ACCESS_KEY_ID = 'test-access-key'
+  process.env.AWS_SECRET_ACCESS_KEY = 'test-secret-key'
   const objects = new Map<string, { body: Buffer; etag: string; type?: string }>()
   mock.method(S3Client.prototype, 'send', async (command: unknown) => {
     if (command instanceof PutObjectCommand) {
@@ -63,7 +66,7 @@ test('authenticated, versioned draft and image lifecycle', async () => {
     }
     const result = await handler(event)
     const body = JSON.parse(result.body) as {
-      version: string; lockId: string; imageKey: string; image: string
+      version: string; lockId: string; imageKey: string; image: string; url: string; uploadUrl?: string; exists?: boolean
       value: { fields: { imageName: string | null; body: string } }; drafts: unknown[]
     }
     return { status: result.statusCode, body }
@@ -113,6 +116,23 @@ test('authenticated, versioned draft and image lifecycle', async () => {
     assert.equal(multiSaved.status, 200)
     assert.equal((await request({ action: 'read', id })).body.image, '')
     assert.equal((await request({ action: 'read-image', id, version: multiSaved.body.version, imageKey: uploadedSvg.body.imageKey })).body.image, svg)
+    const presignedRead = await request({ action: 'presign-read-image', id, version: multiSaved.body.version, imageKey: uploadedSvg.body.imageKey })
+    assert.equal(presignedRead.status, 200)
+    assert.match(presignedRead.body.url, /^https:\/\/.*test-bucket.*X-Amz-Signature=/)
+    assert.equal((await request({ action: 'presign-read-image', id, version: imageSaved.body.version, imageKey: uploadedSvg.body.imageKey })).status, 409)
+    assert.equal((await request({ action: 'presign-read-image', id, version: multiSaved.body.version, imageKey: `images/${id}/${'a'.repeat(64)}` })).status, 404)
+    const newSha = 'b'.repeat(64)
+    const presignedUpload = await request({ action: 'presign-upload', id, contentType: 'image/png', size: 12 * 1024 * 1024, sha256: newSha })
+    assert.equal(presignedUpload.status, 200)
+    assert.equal(presignedUpload.body.exists, false)
+    assert.equal(presignedUpload.body.imageKey, `images/${id}/${newSha}`)
+    assert.match(presignedUpload.body.uploadUrl ?? '', /^https:\/\/.*test-bucket.*X-Amz-Signature=/)
+    const existingSha = uploaded.body.imageKey.split('/').pop()
+    const dedupedUpload = await request({ action: 'presign-upload', id, contentType: 'image/png', size: 100, sha256: existingSha })
+    assert.equal(dedupedUpload.status, 200)
+    assert.equal(dedupedUpload.body.exists, true)
+    assert.equal(dedupedUpload.body.uploadUrl, undefined)
+    assert.equal((await request({ action: 'presign-upload', id, contentType: 'image/png', size: 16 * 1024 * 1024, sha256: newSha })).status, 400)
     assert.equal((await request({ action: 'read-image', id, version: imageSaved.body.version, imageKey: uploadedSvg.body.imageKey })).status, 409)
     assert.equal((await request({ action: 'read-image', id, version: multiSaved.body.version, imageKey: `images/${id}/${'a'.repeat(64)}` })).status, 404)
     const duplicate = { ...multi, fields: { ...multi.fields, images: [...multi.fields.images, { ...multi.fields.images[0], name: 'm40.PNG' }] } }
@@ -132,5 +152,8 @@ test('authenticated, versioned draft and image lifecycle', async () => {
     mock.restoreAll()
     delete process.env.BLOG_DRAFTS_API_KEY
     delete process.env.BLOG_DRAFTS_BUCKET
+    delete process.env.AWS_REGION
+    delete process.env.AWS_ACCESS_KEY_ID
+    delete process.env.AWS_SECRET_ACCESS_KEY
   }
 })

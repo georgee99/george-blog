@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import sharp from 'sharp'
 import { requireAdminApi } from '@/lib/admin-auth'
 import { validateBody, validateDraft } from '@/lib/blog-admin/content'
-import { imageType, imageUrl, oraclePath, validImageName } from '@/lib/blog-admin/image'
+import { imageType, imageUrl, MAX_IMAGE_BYTES, oraclePath, validImageName } from '@/lib/blog-admin/image'
 import { validateSvg } from '@/lib/blog-admin/svg'
 import { optimizeCatOracleImage } from '@/lib/cat-oracle-image'
 import { draftStorage, DraftStorageError } from '@/lib/blog-admin/drafts-client'
@@ -51,7 +51,17 @@ export async function GET(req: NextRequest) {
       if (!sha || !/^[0-9a-f]{40}$/i.test(sha) || !path) {
         return NextResponse.json({ error: 'Invalid draft image.' }, { status: 400, headers })
       }
-      return NextResponse.json(await loadDraftImage(token, number, slug, sha, path), { headers })
+      const { image } = await loadDraftImage(token, number, slug, sha, path)
+      const comma = image.indexOf(',')
+      const mime = image.slice(5, image.indexOf(';'))
+      const bytes = Buffer.from(image.slice(comma + 1), 'base64')
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array(bytes))
+          controller.close()
+        },
+      })
+      return new NextResponse(stream, { headers: { ...headers, 'Content-Type': mime } })
     }
     return NextResponse.json(action === 'load' ? await loadDraft(token, number, slug) : await previewStatus(token, number, slug), { headers })
   } catch (error) {
@@ -113,14 +123,25 @@ export async function POST(req: NextRequest) {
       for (const item of metadata) {
         if (item.name !== null && !validImageName(item.name)) throw new DraftStorageError('Invalid image filename.', 400)
         const type = item.name === null ? 'png' : imageType(item.name)
-        const data = 'images' in stored.value.fields
-          ? (await draftStorage<{ image: string }>({ action: 'read-image', id, version: stored.version, imageKey: item.key })).image
-          : stored.image
-        if (!type || !data.startsWith(`data:image/${type};base64,`) || !/^data:image\/(?:png|jpeg|webp|svg\+xml);base64,[A-Za-z0-9+/]+={0,2}$/.test(data)) {
-          throw new DraftStorageError('The filename extension must match the uploaded image format.', 400)
+        if (!type) throw new DraftStorageError('The filename extension must match the uploaded image format.', 400)
+        let original: Buffer
+        if ('images' in stored.value.fields) {
+          const { url } = await draftStorage<{ url: string }>({ action: 'presign-read-image', id, version: stored.version, imageKey: item.key })
+          const res = await fetch(url, { cache: 'no-store' })
+          if (!res.ok) throw new DraftStorageError('Could not read the uploaded image.', 502)
+          const contentType = res.headers.get('content-type')?.split(';')[0]?.trim()
+          if (contentType && contentType !== `image/${type}`) {
+            throw new DraftStorageError('The filename extension must match the uploaded image format.', 400)
+          }
+          original = Buffer.from(await res.arrayBuffer())
+        } else {
+          const data = stored.image
+          if (!data.startsWith(`data:image/${type};base64,`) || !/^data:image\/(?:png|jpeg|webp|svg\+xml);base64,[A-Za-z0-9+/]+={0,2}$/.test(data)) {
+            throw new DraftStorageError('The filename extension must match the uploaded image format.', 400)
+          }
+          original = Buffer.from(data.slice(data.indexOf(',') + 1), 'base64')
         }
-        const original = Buffer.from(data.slice(data.indexOf(',') + 1), 'base64')
-        if (!original.length || original.length > 2 * 1024 * 1024) throw new DraftStorageError('Each image must be no larger than 2 MB.', 400)
+        if (!original.length || original.length > MAX_IMAGE_BYTES) throw new DraftStorageError('Each image must be no larger than 15 MB.', 400)
         let image: Buffer
         let optimized: Buffer | null = null
         try {
@@ -128,7 +149,7 @@ export async function POST(req: NextRequest) {
             validateSvg(original)
             image = original
           } else {
-            const source = sharp(original, { limitInputPixels: 20_000_000 })
+            const source = sharp(original, { limitInputPixels: 30_000_000 })
             const info = await source.metadata()
             if (info.format !== type) throw new DraftStorageError('The filename extension must match the uploaded image format.', 400)
             image = await source.rotate().toFormat(type).toBuffer()
@@ -138,7 +159,7 @@ export async function POST(req: NextRequest) {
           if (error instanceof DraftStorageError) throw error
           throw new DraftStorageError(`The image ${item.name ?? 'cat'} is invalid or unsupported.`, 400)
         }
-        if (image.length > 2 * 1024 * 1024) throw new DraftStorageError('A converted image is too large; use a smaller image.', 400)
+        if (image.length > MAX_IMAGE_BYTES) throw new DraftStorageError('A converted image is too large; use a smaller image.', 400)
         images.push({ name: item.name, kind: item.kind, image, optimized })
       }
       if (stored.value.number && stored.value.savedSha) {

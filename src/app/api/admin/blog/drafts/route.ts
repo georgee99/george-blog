@@ -21,7 +21,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Invalid request.' }, { status: 400, headers })
     }
     const request = data as Record<string, unknown>
-    if (!['list', 'read', 'read-image', 'save', 'delete', 'image', 'unlock'].includes(String(request.action))) {
+    if (!['list', 'read', 'read-image', 'presign-upload', 'presign-read-image', 'save', 'delete', 'image', 'unlock'].includes(String(request.action))) {
       return NextResponse.json({ error: 'Invalid action.' }, { status: 400, headers })
     }
     if (request.action === 'image' && typeof request.image === 'string' && request.image.startsWith('data:image/svg+xml;base64,')) {

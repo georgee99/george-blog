@@ -4,17 +4,39 @@ import { useEffect, useRef, useState } from 'react'
 import { validateBlogPreview } from '@/app/admin/blog/actions'
 import WritingPreview from '@/components/writing-preview'
 import { tagKey, tagOptions } from '@/lib/blog-admin/tags'
-import { imagePath, imageTag, imageType, imageUrl as draftImageUrl, insertUploadedImage, validImageName, type ImageKind } from '@/lib/blog-admin/image'
+import { imagePath, imageTag, imageType, imageUrl as draftImageUrl, insertUploadedImage, MAX_IMAGE_BYTES, validImageName, type ImageKind } from '@/lib/blog-admin/image'
 import { storedImages, type StoredDraft, type StoredDraftResult } from '@/lib/blog-admin/drafts'
+import { validateSvg } from '@/lib/blog-admin/svg'
 
 interface EditorImage {
   name: string | null
   kind: ImageKind
-  data: string
+  previewUrl: string
+  contentType: string
+  size: number
+  sha256: string
+  blob?: Blob
 }
 
 interface SavedImage extends EditorImage {
   key: string
+}
+
+function serializeEditorFields(values: Fields) {
+  return {
+    title: values.title,
+    slug: values.slug,
+    date: values.date,
+    description: values.description,
+    tags: values.tags,
+    body: values.body,
+    images: values.images.map(({ name, kind, sha256 }) => ({ name, kind, sha256 })),
+  }
+}
+
+async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
+  const hash = await crypto.subtle.digest('SHA-256', buffer)
+  return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
 interface Fields {
@@ -102,12 +124,12 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
   })
   const { images: currentImages, ...textFields } = fields
   const snapshotImages = currentImages.map((image) => {
-    const saved = durableImages.find((item) => item.name === image.name && item.kind === image.kind && item.data === image.data)
+    const saved = durableImages.find((item) => item.name === image.name && item.kind === image.kind && item.sha256 === image.sha256)
     return { name: image.name, kind: image.kind, key: saved?.key ?? null }
   })
   const snapshot = JSON.stringify({ ...textFields, images: snapshotImages })
   const dirty = snapshotImages.some((image) => !image.key) || snapshot !== savedFields
-  const currentSnapshot = JSON.stringify({ fields, number, savedFields, savedSha, published })
+  const currentSnapshot = JSON.stringify({ fields: serializeEditorFields(fields), number, savedFields, savedSha, published })
   const hasContent = Boolean(fields.title || fields.slug || fields.date || fields.description || fields.tags.length || fields.body || fields.images.length || number)
 
   useEffect(() => {
@@ -117,15 +139,34 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
 
   async function saveDraft(values: Fields, pr: number | null, previewFields: string, sha: string, isPublished: boolean) {
     const state = store.current
-    const raw = JSON.stringify({ fields: values, number: pr, savedFields: previewFields, savedSha: sha, published: isPublished })
+    const raw = JSON.stringify({ fields: serializeEditorFields(values), number: pr, savedFields: previewFields, savedSha: sha, published: isPublished })
     const operation = state.queue.catch(() => {}).then(async () => {
       if (state.blocked) throw new Error('This draft changed elsewhere. Copy your changes before reopening it.')
       if (raw === state.last && state.version) return
       setSaveState('saving')
       const savedImages: SavedImage[] = []
       for (const image of values.images) {
-        const saved = state.images.find((item) => item.name === image.name && item.kind === image.kind && item.data === image.data)
-        const key = saved?.key ?? (await storage<{ imageKey: string }>({ action: 'image', id: state.id, image: image.data })).imageKey
+        const saved = state.images.find((item) => item.name === image.name && item.kind === image.kind && item.sha256 === image.sha256)
+        let key = saved?.key
+        if (!key) {
+          const presigned = await storage<{ imageKey: string; uploadUrl?: string; exists?: boolean }>({
+            action: 'presign-upload',
+            id: state.id,
+            contentType: image.contentType,
+            size: image.size,
+            sha256: image.sha256,
+          })
+          if (!presigned.exists && presigned.uploadUrl) {
+            if (!image.blob) throw new Error('Image data is missing. Re-upload the image.')
+            const put = await fetch(presigned.uploadUrl, {
+              method: 'PUT',
+              headers: { 'Content-Type': image.contentType },
+              body: image.blob,
+            })
+            if (!put.ok) throw new Error('Could not upload the image to storage.')
+          }
+          key = presigned.imageKey
+        }
         savedImages.push({ ...image, key })
       }
       state.images = savedImages
@@ -142,7 +183,7 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
         if (error instanceof Error && error.message.includes('changed elsewhere')) state.blocked = true
         throw error
       }
-      const durable = JSON.stringify({ fields: values, number: pr, savedFields: previewFields, savedSha: sha, published: isPublished })
+      const durable = JSON.stringify({ fields: serializeEditorFields(values), number: pr, savedFields: previewFields, savedSha: sha, published: isPublished })
       state.last = durable
       setDurableSnapshot(durable)
       setSaveState('saved')
@@ -257,8 +298,8 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
 
   async function upload(file: File | undefined) {
     if (!file) return
-    if (file.size > 2 * 1024 * 1024 || !file.size) {
-      setError('Choose an image no larger than 2 MB.')
+    if (file.size > MAX_IMAGE_BYTES || !file.size) {
+      setError('Choose an image no larger than 15 MB.')
       return
     }
     const type = imageType(file.name)
@@ -279,15 +320,20 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
     }
     setBusy(true)
     try {
-      const data = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader()
-        reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('Could not read the image.'))
-        reader.onerror = () => reject(new Error('Could not read the image.'))
-        reader.readAsDataURL(file)
-      })
+      const buffer = await file.arrayBuffer()
+      if (type === 'svg+xml') {
+        try {
+          validateSvg(new Uint8Array(buffer))
+        } catch (err) {
+          throw new Error(err instanceof Error ? `Invalid SVG: ${err.message}` : 'Invalid SVG.')
+        }
+      }
+      const sha256 = await sha256Hex(buffer)
       const body = existing ? fields.body : insertUploadedImage(fields.body, file.name, fields.slug, imageKind)
       if (body.length > 100_000) throw new Error('The article is too long to insert the image tag. Shorten it and try again.')
-      const image: EditorImage = { name: file.name, kind: imageKind, data: data.replace(/^data:[^;]*;base64,/, `data:image/${type};base64,`) }
+      const previewUrl = URL.createObjectURL(file)
+      if (existing?.previewUrl.startsWith('blob:')) URL.revokeObjectURL(existing.previewUrl)
+      const image: EditorImage = { name: file.name, kind: imageKind, previewUrl, contentType: `image/${type}`, size: file.size, sha256, blob: file }
       setFields((latest) => ({
         ...latest, body,
         images: existing ? latest.images.map((item) => item === existing ? image : item) : [...latest.images, image],
@@ -307,6 +353,7 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
       return
     }
     if (!window.confirm('Remove this image from the draft?')) return
+    if (image.previewUrl.startsWith('blob:')) URL.revokeObjectURL(image.previewUrl)
     setFields((current) => ({ ...current, images: current.images.filter((item) => item !== image) }))
     setError('')
   }
@@ -328,7 +375,7 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
       setNumber(result.number)
       setSavedFields(result.value.savedFields)
       setSavedSha(result.sha)
-      const durable = JSON.stringify({ fields, number: result.number, savedFields: result.value.savedFields, savedSha: result.sha, published: false })
+      const durable = JSON.stringify({ fields: serializeEditorFields(fields), number: result.number, savedFields: result.value.savedFields, savedSha: result.sha, published: false })
       store.current.last = durable
       setDurableSnapshot(durable)
       setSaveState('saved')
@@ -351,7 +398,7 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
     try {
       const result = await storage<StoredDraftResult>({ action: 'read', id: store.current.id })
       const images = currentImages.map((image) => {
-        const saved = store.current.images.find((item) => item.name === image.name && item.kind === image.kind && item.data === image.data)
+        const saved = store.current.images.find((item) => item.name === image.name && item.kind === image.kind && item.sha256 === image.sha256)
         return { name: image.name, kind: image.kind, key: saved?.key ?? null }
       })
       const unchanged = JSON.stringify(result.value) === JSON.stringify({
@@ -415,17 +462,40 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
     const metadata = storedImages(stored)
     const savedImages: SavedImage[] = []
     for (const image of metadata) {
-      const data = 'images' in stored
-        ? (await storage<{ image: string }>({ action: 'read-image', id: result.id, version: result.version, imageKey: image.key })).image
-        : result.image
-      savedImages.push({ ...image, data })
+      let blob: Blob
+      let sha256: string
+      if ('images' in stored) {
+        const { url } = await storage<{ url: string }>({ action: 'presign-read-image', id: result.id, version: result.version, imageKey: image.key })
+        const res = await fetch(url)
+        if (!res.ok) throw new Error('Could not load draft image.')
+        blob = await res.blob()
+        sha256 = image.key.split('/').pop() ?? await sha256Hex(await blob.arrayBuffer())
+      } else {
+        const res = await fetch(result.image)
+        blob = await res.blob()
+        sha256 = await sha256Hex(await blob.arrayBuffer())
+      }
+      const type = image.name ? imageType(image.name) : 'png'
+      savedImages.push({
+        ...image,
+        previewUrl: URL.createObjectURL(blob),
+        contentType: blob.type || `image/${type ?? 'png'}`,
+        size: blob.size,
+        sha256,
+        blob,
+      })
     }
     const text = { title: stored.title, slug: stored.slug, date: stored.date, description: stored.description, tags: stored.tags, body: stored.body }
-    const restored = { ...text, images: savedImages.map(({ name, kind, data }) => ({ name, kind, data })) }
+    const restored = {
+      ...text,
+      images: savedImages.map(({ name, kind, previewUrl, contentType, size, sha256, blob }) => ({
+        name, kind, previewUrl, contentType, size, sha256, blob,
+      })),
+    }
     const normalizedFields = { ...text, images: metadata }
     const migratedSavedFields = 'images' in stored ? result.value.savedFields
       : result.value.savedFields === JSON.stringify(stored) ? JSON.stringify(normalizedFields) : ''
-    const raw = JSON.stringify({ fields: restored, number: result.value.number, savedFields: migratedSavedFields, savedSha: result.value.savedSha, published: result.value.published })
+    const raw = JSON.stringify({ fields: serializeEditorFields(restored), number: result.value.number, savedFields: migratedSavedFields, savedSha: result.value.savedSha, published: result.value.published })
     Object.assign(store.current, { id: result.id, version: result.version, images: savedImages, last: 'images' in stored ? raw : '', blocked: false })
     setFields(restored)
     setNumber(result.value.number)
@@ -470,8 +540,22 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
           action: 'load-image', number: String(result.number), slug: draft.slug, sha: result.sha,
           path: imagePath(image.name, draft.slug, image.kind),
         })
-        const loaded = await responseJson<{ image: string }>(await fetch(`/api/admin/blog?${imageParams}`, { cache: 'no-store' }))
-        images.push({ ...image, data: loaded.image })
+        const res = await fetch(`/api/admin/blog?${imageParams}`, { cache: 'no-store' })
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}))
+          throw new Error(typeof data.error === 'string' ? data.error : `Request failed (${res.status}).`)
+        }
+        const blob = await res.blob()
+        const sha256 = await sha256Hex(await blob.arrayBuffer())
+        const type = image.name ? imageType(image.name) : 'png'
+        images.push({
+          ...image,
+          previewUrl: URL.createObjectURL(blob),
+          contentType: blob.type || `image/${type ?? 'png'}`,
+          size: blob.size,
+          sha256,
+          blob,
+        })
       }
       const restored = { ...result.draft, images }
       Object.assign(store.current, { id: crypto.randomUUID(), version: null, images: [], last: '', blocked: false })
@@ -509,7 +593,7 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
       })
       const result = await responseJson<{ version: string }>(response)
       store.current.version = result.version
-      const durable = JSON.stringify({ fields, number, savedFields, savedSha, published: true })
+      const durable = JSON.stringify({ fields: serializeEditorFields(fields), number, savedFields, savedSha, published: true })
       store.current.last = durable
       setDurableSnapshot(durable)
       setPublished(true)
@@ -585,7 +669,7 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
     }
   }
 
-  const previewImages = Object.fromEntries(fields.images.map((image) => [draftImageUrl(image.name, fields.slug, image.kind), image.data]))
+  const previewImages = Object.fromEntries(fields.images.map((image) => [draftImageUrl(image.name, fields.slug, image.kind), image.previewUrl]))
 
   if (!loaded) return <p>Loading editor…</p>
 
@@ -710,7 +794,7 @@ export default function BlogEditor({ existingTags }: { existingTags: string[] })
               <option value="other">Other (/inserts/)</option>
             </select>
           </label>
-          <label className="block text-sm">Add image (PNG, JPEG, WebP or SVG; up to 2 MB each, 10 per post)
+          <label className="block text-sm">Add image (PNG, JPEG, WebP or SVG; up to 15 MB each, 10 per post)
             <input type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml,.svg" className={input} onChange={(e) => {
               const file = e.target.files?.[0]
               e.target.value = ''

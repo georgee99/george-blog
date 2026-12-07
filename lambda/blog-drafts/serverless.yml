@@ -64,6 +64,20 @@ resources:
           ServerSideEncryptionConfiguration:
             - ServerSideEncryptionByDefault:
                 SSEAlgorithm: AES256
+        CorsConfiguration:
+          CorsRules:
+            - AllowedOrigins:
+                - https://georgeelz.blog
+                - https://www.georgeelz.blog
+                - https://*.vercel.app
+                - http://localhost:3000
+                - http://127.0.0.1:3000
+              AllowedMethods:
+                - GET
+                - PUT
+              AllowedHeaders:
+                - Content-Type
+              MaxAge: 3600
 
     DraftsBucketPolicy:
       Type: AWS::S3::BucketPolicy

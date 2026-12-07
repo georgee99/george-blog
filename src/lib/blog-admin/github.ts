@@ -1,7 +1,7 @@
 import { createSign, randomUUID } from 'node:crypto'
 import matter from 'gray-matter'
 import { postSource, validateDraft, type BlogDraft } from './content'
-import { imagePath, imageType, oraclePath, validImageName, type ImageKind } from './image'
+import { imagePath, imageType, MAX_IMAGE_BYTES, oraclePath, validImageName, type ImageKind } from './image'
 
 const repo = '/repos/georgee99/george-blog'
 const branchPrefix = 'blog-admin/'
@@ -214,7 +214,7 @@ export async function listDrafts(token: string) {
 async function readFile(token: string, path: string, ref: string) {
   const info = await github<{ sha: string }>(`${repo}/contents/${encodePath(path)}?ref=${encodeURIComponent(ref)}`, token)
   const blob = await github<{ encoding: string; content: string; size: number }>(`${repo}/git/blobs/${info.sha}`, token)
-  if (blob.encoding !== 'base64' || blob.size > 2 * 1024 * 1024) {
+  if (blob.encoding !== 'base64' || blob.size > MAX_IMAGE_BYTES) {
     throw new GithubError('A draft file is too large or could not be decoded.')
   }
   return Buffer.from(blob.content, 'base64')

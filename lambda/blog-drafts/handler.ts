@@ -1,9 +1,11 @@
 import { createHash, randomUUID, timingSafeEqual } from 'crypto'
 import type { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda'
 import { GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 
 const s3 = new S3Client({})
-const maxImage = 2 * 1024 * 1024
+const maxImage = 15 * 1024 * 1024
+const allowedContentTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml'])
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
 function json(statusCode: number, body: object): APIGatewayProxyResult {
@@ -135,7 +137,7 @@ export async function handler(event: APIGatewayProxyEvent): Promise<APIGatewayPr
       const type = prefix === 'data:image/svg+xml;base64' && /<svg(?:\s|>)/.test(bytes.toString('utf8'))
         ? 'image/svg+xml' : mediaType(bytes)
       if (!bytes.length || bytes.length > maxImage || !type || prefix !== `data:${type};base64`) {
-        throw new RequestError('Choose a valid PNG, JPEG, WebP or SVG image no larger than 2 MB.', 400)
+        throw new RequestError('Choose a valid PNG, JPEG, WebP or SVG image no larger than 15 MB.', 400)
       }
       const imageKey = `images/${id}/${createHash('sha256').update(bytes).digest('hex')}`
       try {
@@ -145,7 +147,27 @@ export async function handler(event: APIGatewayProxyEvent): Promise<APIGatewayPr
       }
       return json(200, { imageKey })
     }
-    if (data.action === 'read' || data.action === 'read-image') {
+    if (data.action === 'presign-upload') {
+      if (typeof data.contentType !== 'string' || !allowedContentTypes.has(data.contentType) ||
+          !Number.isSafeInteger(data.size) || Number(data.size) <= 0 || Number(data.size) > maxImage ||
+          typeof data.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(data.sha256)) {
+        throw new RequestError('Choose a valid PNG, JPEG, WebP or SVG image no larger than 15 MB.', 400)
+      }
+      const imageKey = `images/${id}/${data.sha256}`
+      try {
+        await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: imageKey }))
+        return json(200, { imageKey, exists: true })
+      } catch (error) {
+        if (s3Status(error) !== 404) throw error
+      }
+      const uploadUrl = await getSignedUrl(
+        s3,
+        new PutObjectCommand({ Bucket: bucket, Key: imageKey, ContentType: data.contentType, ContentLength: Number(data.size) }),
+        { expiresIn: 300 },
+      )
+      return json(200, { imageKey, uploadUrl, exists: false })
+    }
+    if (data.action === 'read' || data.action === 'read-image' || data.action === 'presign-read-image') {
       let result
       try { result = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key })) } catch (error) {
         if (s3Status(error) === 404) throw new RequestError('Draft not found.', 404)
@@ -155,12 +177,16 @@ export async function handler(event: APIGatewayProxyEvent): Promise<APIGatewayPr
       const record = JSON.parse(await result.Body.transformToString())
       if (record.deleted) throw new RequestError('Draft not found.', 404)
       const value = validateValue(record.value, id)
-      if (data.action === 'read-image') {
+      if (data.action === 'read-image' || data.action === 'presign-read-image') {
         if (typeof data.version !== 'string' || data.version !== result.ETag) {
           throw new RequestError('This draft changed elsewhere. Reopen it before loading images.', 409)
         }
         const keys = imageKeys(value.fields)
         if (typeof data.imageKey !== 'string' || !keys.includes(data.imageKey)) throw new RequestError('Draft image not found.', 404)
+        if (data.action === 'presign-read-image') {
+          const url = await getSignedUrl(s3, new GetObjectCommand({ Bucket: bucket, Key: data.imageKey }), { expiresIn: 300 })
+          return json(200, { url })
+        }
         const stored = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: data.imageKey }))
         if (!stored.Body || !stored.ContentType) throw new Error('Draft image is incomplete.')
         return json(200, { image: `data:${stored.ContentType};base64,${Buffer.from(await stored.Body.transformToByteArray()).toString('base64')}` })

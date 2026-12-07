@@ -1,5 +1,7 @@
 export type ImageKind = 'cat' | 'other'
 
+export const MAX_IMAGE_BYTES = 15 * 1024 * 1024
+
 export function imageType(name: string): 'png' | 'jpeg' | 'webp' | 'svg+xml' | null {
   if (/\.png$/i.test(name)) return 'png'
   if (/\.jpe?g$/i.test(name)) return 'jpeg'
