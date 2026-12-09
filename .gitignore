@@ -22,6 +22,10 @@ dist/
 /build
 .serverless/
 docs/
+!/docs/
+/docs/*
+!/docs/agents/
+!/docs/agents/**
 
 # misc
 .DS_Store
